@@ -19,7 +19,23 @@
 #    Jegliche kommerzielle Nutzung, Verwertung oder der Verkauf dieses Codes
 #    oder von Teilen davon ist ausdrücklich untersagt.
 #
-# 4. Haftungsausschluss:
+## ==============================================================================
+# VERBINDLICHE QUELLCODE-OFFENLEGUNG BEI ÄNDERUNG UND WEITERGABE
+# 4. Zwingende Offenlegung: Wird dieser Python-Code ganz oder teilweise
+#    verändert, erweitert oder in eine ausführbare Datei (insbesondere .exe)
+#    verpackt und der Öffentlichkeit zugänglich gemacht, muss der vollständige,
+#    aktuelle Python-Quellcode in jedem Fall ebenfalls öffentlich bereitgestellt
+#    werden.
+# 5. Keine Ausnahme durch Packaging oder .exe: Das Erstellen einer .exe-Datei,
+#    eines Bundles oder einer sonstigen komprimierten bzw. ausführbaren Form
+#    hebt diese Pflicht nicht auf.
+# 6. Form und Bereitstellung: Der Quellcode muss im lesbaren, bearbeitbaren
+#    .py-Format (inklusive aller geänderten und neu hinzugefügten Skripte) frei
+#    und ohne unzumutbare Hürden zugänglich sein, sobald das Programm oder die
+#    .exe-Datei öffentlich bereitgestellt wird.
+#
+# ==============================================================================
+# 7. Haftungsausschluss:
 #    Die Nutzung des Codes erfolgt auf eigene Gefahr. Für Schäden, Fehler oder
 #    Schadcode, die durch Veränderungen Dritter entstehen, übernimmt der Autor
 #    keinerlei Verantwortung und Haftung.
