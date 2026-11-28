@@ -1,7 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# ==============================================================================
+# Urheberrecht & Nutzungsbedingungen
+# Copyright (c) 2026 Timo Brockstedt
+# ==============================================================================
+#
+# 1. Urheberrecht:
+#    Alle Rechte an diesem Programm und dem Quellcode liegen bei Timo Brockstedt.
+#    Dieser Hinweis muss bei jeder Weitergabe vollständig erhalten bleiben.
+#
+# 2. Private Nutzung & Weitergabe:
+#    - Die private Nutzung sowie eigene Anpassungen des Codes sind erlaubt.
+#    - Angepasste oder erweiterte Versionen dürfen ausschließlich kostenlos
+#      und nur unter exakt diesen Nutzungsbedingungen innerhalb der
+#      Zusi-Community weitergegeben werden.
+#
+# 3. Verbot kommerzieller Nutzung:
+#    Jegliche kommerzielle Nutzung, Verwertung oder der Verkauf dieses Codes
+#    oder von Teilen davon ist ausdrücklich untersagt.
+#
+# 4. Haftungsausschluss:
+#    Die Nutzung des Codes erfolgt auf eigene Gefahr. Für Schäden, Fehler oder
+#    Schadcode, die durch Veränderungen Dritter entstehen, übernimmt der Autor
+#    keinerlei Verantwortung und Haftung.
+# ==============================================================================
 """
-Zusi 3 Geschwindigkeitsanzeige (TCP) – Version 5
+Zusi 3 Geschwindigkeitsanzeige (TCP) – Version 6
 
 Zeigt live aus Zusi 3 an:
   * gefahrene Geschwindigkeit, Streckenkilometer, Zusi-Uhrzeit
@@ -37,7 +61,7 @@ except ImportError:        # pragma: no cover
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 1436
 CLIENT_NAME = "Python Zusi-Tacho"
-CLIENT_VERSION = "5.0"
+CLIENT_VERSION = "6.0"
 
 VORSCHAU_SPEED_M = 2000     # Vorschau nächste Geschwindigkeit
 VORSCHAU_HALT_M = 3000      # Vorschau nächster Halt
@@ -99,6 +123,56 @@ PZB_500 = {2: (40, 25), 3: (50, 35), 4: (65, 45), 5: (65, 45)}
 PZB_1000_WEG, PZB_1000_WIRKSAM = 1250.0, 700.0
 PZB_500_WEG, PZB_500_RAMPE = 250.0, 153.0
 ZUGART_NAME = {2: "U", 3: "M", 4: "O", 5: "S-Bahn"}
+
+# --------------------------------------------------------------------------
+# PZB-/Indusi-Bauarten mit ihrer Überwachungsart
+#   art "kurve": stetige Überwachungskurven (1000 Hz zeitabhängig, 500 Hz wegabhängig)
+#   art "punkt": nur Prüfungen an einzelnen Punkten
+#        1000 Hz: Geschwindigkeitsprüfung T Sekunden nach dem Magneten
+#        500 Hz:  Sofortprüfung am Magneten
+#   restriktiv: kennt die restriktive Überwachung (45 / 25 km/h)
+#   vmax:       überwacht die Zugart-Höchstgeschwindigkeit
+#   gesichert:  False = Werte nicht durch Quellen bestätigt, bitte prüfen
+# --------------------------------------------------------------------------
+PZB_PUNKT_1000 = {2: (60, 34), 3: (75, 26), 4: (95, 20), 5: (95, 20)}   # (V-Prüf, T s)
+PZB_PUNKT_500 = {2: 40, 3: 50, 4: 65, 5: 65}
+PZB_SYSTEME = {
+    "PZB 90": dict(art="kurve", restriktiv=True, vmax=True, gesichert=True,
+                   info="PZB 90 (auch I 60 M, PZ 80 R, Trainguard Basic, EBICab)"),
+    "I 60 R": dict(art="kurve", restriktiv=False, vmax=True, gesichert=True,
+                   info="I 60 R – Kurven wie PZB 90, ohne restriktive Überwachung"),
+    "I 80 (LZB 80)": dict(art="kurve", restriktiv=False, vmax=True, gesichert=False,
+                          info="I 80 / LZB 80 ohne PZB 90 – Kurven wie I 60 R"),
+    "PZ 80 (DR)": dict(art="kurve", restriktiv=True, vmax=True, gesichert=False,
+                       info="PZ 80 der DR – Kurven vorläufig wie PZB 90"),
+    "I 60 / PZB 60": dict(art="punkt", restriktiv=False, vmax=False, gesichert=False,
+                          info="I 60 / PZB 60 (ÖBB) – Punktprüfungen, keine Kurve"),
+    "I 54": dict(art="punkt", restriktiv=False, vmax=False, gesichert=False,
+                 info="I 54 – Punktprüfungen, Werte vorläufig wie I 60"),
+}
+PZB_SYSTEM_AUSWAHL = ["Automatisch"] + list(PZB_SYSTEME)
+GLEIS_AUSWAHL = ["Automatisch", "Regelgleis", "Gegengleis"]
+
+
+def pzb_system_erkennen(bauart):
+    """Ordnet den von Zusi gemeldeten Bauart-Text einem System aus PZB_SYSTEME zu.
+    Liefert (Systemname, erkannt: bool)."""
+    if not bauart:
+        return "PZB 90", False
+    b = bauart.lower().replace(" ", "").replace("-", "").replace("_", "")
+    if any(x in b for x in ("pzb90", "trainguard", "ebicab", "i60m", "pz80r", "pr80r")):
+        return "PZB 90", True
+    if "pz80" in b:
+        return "PZ 80 (DR)", True
+    if "i60r" in b:
+        return "I 60 R", True
+    if "pzb60" in b or "i60" in b:
+        return "I 60 / PZB 60", True
+    if "i54" in b or "h54" in b:
+        return "I 54", True
+    if "i80" in b or "lzb80" in b:
+        return "I 80 (LZB 80)", True
+    return "PZB 90", False
 
 # Zugsicherungs-Zustände (IndusiZustand 0x0002), bei denen die PZB nicht überwacht
 PZB_INAKTIV = (1, 2, 3)
@@ -396,6 +470,20 @@ class Buchfahrplan:
             return True
         return g == ("3" if gegengleis else "2")
 
+    @property
+    def hat_gegengleis(self):
+        return any(r["gleis"] == "3" for r in self.rows)
+
+    def vmax_konstant(self, L1, L2, gegengleis):
+        """Buchfahrplan-Höchstgeschwindigkeit, wenn sie im ganzen Bereich L1..L2
+        gleich bleibt, sonst None (Wechselpunkt in der Nähe)."""
+        v = self.vmax_bei(L1, gegengleis)
+        for row in self.rows:
+            if L1 < row["L"] <= L2 and row["vmax"] is not None \
+                    and self.gilt_fuer(row, gegengleis) and abs(row["vmax"] - (v or -1)) > 0.5:
+                return None
+        return v
+
     def vmax_bei(self, L, gegengleis=False):
         """Buchfahrplan-Höchstgeschwindigkeit (km/h) an Laufweg L."""
         v = None
@@ -405,6 +493,61 @@ class Buchfahrplan:
             if row["vmax"] is not None and self.gilt_fuer(row, gegengleis):
                 v = row["vmax"]
         return v
+
+
+class GleisErkennung:
+    """Erkennt Fahrten auf dem Gegengleis.
+    Zusi meldet das Gleis nicht direkt. Die Streckenhöchstgeschwindigkeit (0x004D)
+    gehört aber zum tatsächlich befahrenen Gleis. Wo der Buchfahrplan für Regel-
+    und Gegengleis verschiedene Höchstgeschwindigkeiten nennt, zeigt der Vergleich,
+    auf welchem Gleis der Zug fährt. Ein Wechsel gilt erst, wenn er über
+    BESTAETIGUNG_M Meter Fahrweg bestätigt ist."""
+
+    ABSTAND_M = 150        # Abstand zu Geschwindigkeitswechseln im Buchfahrplan
+    BESTAETIGUNG_M = 200   # so weit muss ein neuer Befund stabil bleiben
+    TOLERANZ_KMH = 1.0
+
+    def __init__(self):
+        self.gegengleis = False
+        self.erkannt = False          # wurde schon einmal sicher erkannt?
+        self.grund = "noch keine Erkennung – Regelgleis angenommen"
+        self._kandidat = None
+        self._kand_seit = None
+        self._letzter_weg = None
+
+    def update(self, fpl, pos, v_strecke_kmh, gesamtweg, km, zuglaenge):
+        if fpl is None or pos is None or gesamtweg is None:
+            return
+        if self._letzter_weg is not None and gesamtweg < self._letzter_weg - 5:
+            self._kandidat = None           # Sprung zurück (neue Fahrt)
+        self._letzter_weg = gesamtweg
+        if not fpl.hat_gegengleis:
+            self.gegengleis, self.erkannt = False, True
+            self.grund = "Buchfahrplan ohne Gegengleis-Angaben – Regelgleis"
+            return
+        if not v_strecke_kmh:
+            return
+        L1, L2 = pos - zuglaenge - self.ABSTAND_M, pos + self.ABSTAND_M
+        vr = fpl.vmax_konstant(L1, L2, False)
+        vg = fpl.vmax_konstant(L1, L2, True)
+        if vr is None or vg is None or abs(vr - vg) < self.TOLERANZ_KMH:
+            return                          # hier nicht unterscheidbar
+        passt_r = abs(v_strecke_kmh - vr) < self.TOLERANZ_KMH
+        passt_g = abs(v_strecke_kmh - vg) < self.TOLERANZ_KMH
+        if passt_r == passt_g:
+            return                          # z. B. Langsamfahrstelle
+        befund = passt_g
+        if befund == self.gegengleis and self.erkannt:
+            self._kandidat = None
+            return
+        if self._kandidat != befund:
+            self._kandidat, self._kand_seit = befund, gesamtweg
+        if gesamtweg - self._kand_seit >= self.BESTAETIGUNG_M or not self.erkannt:
+            self.gegengleis, self.erkannt, self._kandidat = befund, True, None
+            gl = "Gegengleis" if befund else "Regelgleis"
+            ort = f" seit km {km:.1f}" if km is not None else ""
+            self.grund = (f"{gl}{ort} (Strecke {v_strecke_kmh:.0f} km/h, Fahrplan "
+                          f"Regelgleis {vr:.0f} / Gegengleis {vg:.0f} km/h)")
 
 
 class Laufweg:
@@ -444,14 +587,18 @@ class Laufweg:
 # ==========================================================================
 class Konfig(dict):
     STANDARD = {"host": DEFAULT_HOST, "port": DEFAULT_PORT, "stil": "Ks",
-                "gegengleis": False, "la_beachten": True,
-                "signal_speed": "Automatisch", "signal_dist": "Automatisch"}
+                "gegengleis": False, "gleis": "Automatisch", "la_beachten": True,
+                "signal_speed": "Automatisch", "signal_dist": "Automatisch",
+                "pzb_system": "Automatisch"}
 
     def __init__(self):
         super().__init__(self.STANDARD)
         try:
             with open(KONFIG_DATEI, encoding="utf-8") as f:
-                self.update(_json.load(f))
+                daten = _json.load(f)
+            self.update(daten)
+            if "gleis" not in daten and daten.get("gegengleis"):
+                self["gleis"] = "Gegengleis"      # alte Einstellung übernehmen
         except (OSError, ValueError):
             pass
 
@@ -618,6 +765,7 @@ class Zustand:
         self.fpl_fehler = None
         self.zugnummer = None
         self.laufweg = Laufweg()
+        self.gleis = GleisErkennung()
         self.connected_at = None
         self.sig.reset()
         self.sig_letzt = (None, None)     # (speed, dist) des nächsten Signals, letzter Stand
@@ -756,9 +904,34 @@ class Zustand:
         self._t_last = t
         return t
 
+    def gleis_wahl(self):
+        """-> (gegengleis: bool, Text für die Anzeige). Die Erkennung läuft immer mit,
+        eine Auswahl von Hand hat aber Vorrang."""
+        strecke = self.v_strecke * MS if self.v_strecke and self.v_strecke > 0 else None
+        self.gleis.update(self.fpl, self.laufweg.jetzt(self.gesamtweg), strecke,
+                          self.gesamtweg, self.km, self.zuglaenge())
+        wahl = self.konfig.get("gleis", "Automatisch")
+        if wahl in ("Regelgleis", "Gegengleis"):
+            erk = ("Gegengleis" if self.gleis.gegengleis else "Regelgleis") \
+                if self.gleis.erkannt else "–"
+            return wahl == "Gegengleis", f"{wahl} (von Hand gewählt, Erkennung: {erk})"
+        return self.gleis.gegengleis, self.gleis.grund
+
     def zugart(self):
         z = self.einst.int(0x0001) if self.einst is not None else None
         return z if z in PZB_1000 else 4
+
+    def pzb_system(self):
+        """-> (Systemname, Beschreibung der Herkunft)"""
+        wahl = self.konfig.get("pzb_system", "Automatisch")
+        if wahl in PZB_SYSTEME:
+            return wahl, "von Hand gewählt"
+        name, erkannt = pzb_system_erkennen(self.bauart)
+        if erkannt:
+            return name, f"erkannt aus „{self.bauart}“"
+        if self.bauart:
+            return name, f"„{self.bauart}“ unbekannt – Standard PZB 90"
+        return name, "keine Bauart gemeldet – Standard PZB 90"
 
     def _magnet(self, typ):
         self.magnete.insert(0, {"typ": typ, "km": self.km, "uhr": self.uhrzeit_text(),
@@ -785,11 +958,11 @@ class Zustand:
         if steigt("lm1000") or hupe_1000:
             self._magnet("1000 Hz" + (" (über PZB-Hupe erkannt)" if hupe_1000 else ""))
             self.kurven["1000"] = {"typ": "1000", "s0": weg, "t0": t, "za": self.zugart(),
-                                   "ist": [], "ende": False}
+                                   "sys": self.pzb_system()[0], "ist": [], "ende": False}
         if steigt("lm500"):
             self._magnet("500 Hz")
             self.kurven["500"] = {"typ": "500", "s0": weg, "t0": t, "za": self.zugart(),
-                                  "ist": [], "ende": False}
+                                  "sys": self.pzb_system()[0], "ist": [], "ende": False}
         if akt["zw"] == 4 and p.get("zw") != 4:
             self._magnet("2000 Hz – Halt überfahren (Zwangsbremsung)")
         if steigt("befehl"):
@@ -810,13 +983,22 @@ class Zustand:
                 del self.kurven[typ]
 
     def v_ueberwachung(self, k, s_rel, t_rel):
+        """Überwachungsgeschwindigkeit der laufenden Kurve (km/h).
+        Bei Punktprüfung: die Prüfgeschwindigkeit, solange die Prüfung noch
+        bevorsteht bzw. am Prüfpunkt; danach None (keine Überwachung mehr)."""
+        sysd = PZB_SYSTEME.get(k.get("sys"), PZB_SYSTEME["PZB 90"])
         mb = self.zi(0x000C) or 0
+        if sysd["art"] == "punkt":
+            if k["typ"] == "1000":
+                v, T = PZB_PUNKT_1000[k["za"]]
+                return float(v) if t_rel <= T + 1.0 else None
+            return float(PZB_PUNKT_500[k["za"]]) if s_rel <= 30.0 else None
         if k["typ"] == "1000":
-            if mb in (2, 3):
+            if sysd["restriktiv"] and mb in (2, 3):
                 return float(PZB_RESTRIKTIV)
             va, ve, T = PZB_1000[k["za"]]
             return max(ve, va - (va - ve) * max(t_rel, 0.0) / T)
-        if mb == 4:
+        if sysd["restriktiv"] and mb == 4:
             return float(PZB_RESTRIKTIV_500)
         va, ve = PZB_500[k["za"]]
         return max(ve, va - (va - ve) * max(s_rel, 0.0) / PZB_500_RAMPE)
@@ -828,13 +1010,40 @@ class Zustand:
             return None
         laufend = not k["ende"]
         typ, za = k["typ"], k["za"]
+        sys_name = k.get("sys", "PZB 90")
+        sysd = PZB_SYSTEME.get(sys_name, PZB_SYSTEME["PZB 90"])
         laenge = PZB_1000_WEG if typ == "1000" else PZB_500_WEG
         if k["ist"]:
             s_now, v_now, t_now = k["ist"][-1]
         else:
             s_now, v_now, t_now = 0.0, 0.0, 0.0
-        kurve = []
-        if typ == "1000":
+        vorl = "" if sysd["gesichert"] else "  (Werte vorläufig)"
+        kurve, punkte, rest_t = [], [], None
+        if sysd["art"] == "punkt":
+            if typ == "1000":
+                vp, T = PZB_PUNKT_1000[za]
+                s_T = None                                  # Ort der Prüfung
+                for s_i, _, t_i in k["ist"]:
+                    if t_i >= T:
+                        s_T = s_i
+                        break
+                if s_T is None:                             # Prognose bei gleicher Geschw.
+                    s_T = s_now + max(T - t_now, 0.0) * max(v_now / MS, 0.0)
+                punkte.append((min(s_T, laenge), vp, f"Prüfung nach {T} s"))
+                text = (f"1000 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: "
+                        f"Prüfung nach {T} s auf ≤ {vp} km/h{vorl}")
+                rest_t = max(0.0, T - t_now)
+            else:
+                vp = PZB_PUNKT_500[za]
+                punkte.append((0.0, vp, "Sofortprüfung"))
+                text = (f"500 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: "
+                        f"Sofortprüfung am Magneten ≤ {vp} km/h{vorl}")
+            va = ve = vp
+            v_ue = self.v_ueberwachung(k, s_now, t_now)
+            # Warnung nur, wenn die Prüfung kurz bevorsteht bzw. gerade läuft
+            warn = (v_ue is not None and v_now > v_ue + 0.5
+                    and (rest_t is None or rest_t <= 5.0))
+        elif typ == "1000":
             for s_i, _, t_i in k["ist"][::max(1, len(k["ist"]) // 300)]:
                 kurve.append((s_i, self.v_ueberwachung(k, s_i, t_i)))
             v_ms = max(v_now / MS, 1.0)
@@ -843,19 +1052,25 @@ class Zustand:
                 kurve.append((s, self.v_ueberwachung(k, s, t_now + (s - s_now) / v_ms)))
                 s += 10
             va, ve, T = PZB_1000[za]
-            text = f"1000 Hz · Zugart {ZUGART_NAME[za]}: {va} → {ve} km/h in {T} s, aktiv {laenge:.0f} m"
+            text = (f"1000 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: {va} → {ve} km/h "
+                    f"in {T} s, aktiv {laenge:.0f} m{vorl}")
             rest_t = max(0.0, T - t_now)
+            v_ue = self.v_ueberwachung(k, s_now, t_now)
+            warn = v_now > v_ue + 0.5
         else:
             s = 0.0
             while s <= laenge:
                 kurve.append((s, self.v_ueberwachung(k, s, 0)))
                 s += 5
             va, ve = PZB_500[za]
-            text = f"500 Hz · Zugart {ZUGART_NAME[za]}: {va} → {ve} km/h in 153 m, aktiv {laenge:.0f} m"
-            rest_t = None
+            text = (f"500 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: {va} → {ve} km/h "
+                    f"in 153 m, aktiv {laenge:.0f} m{vorl}")
+            v_ue = self.v_ueberwachung(k, s_now, t_now)
+            warn = v_now > v_ue + 0.5
         return {"typ": typ, "laufend": laufend, "text": text, "laenge": laenge,
+                "system": sys_name, "art": sysd["art"], "punkte": punkte,
                 "kurve": kurve, "ist": [(a, b) for a, b, _ in k["ist"]],
-                "s": s_now, "v": v_now, "v_ue": self.v_ueberwachung(k, s_now, t_now),
+                "s": s_now, "v": v_now, "v_ue": v_ue, "warn": laufend and warn,
                 "v_start": va, "v_ende": ve, "rest_m": max(0.0, laenge - s_now),
                 "rest_t": rest_t, "ende_grund": k.get("ende_grund", "")}
 
@@ -870,6 +1085,7 @@ class Zustand:
             except Exception as e:  # noqa: BLE001
                 self.fpl, self.fpl_fehler = None, f"Buchfahrplan nicht lesbar: {e}"
             self.laufweg = Laufweg()
+            self.gleis = GleisErkennung()
             spaet = self.connected_at and time.monotonic() - self.connected_at > 3
             if spaet and self.gesamtweg is not None:
                 self.laufweg.offset = self.gesamtweg
@@ -919,7 +1135,8 @@ class Zustand:
     # --- Berechnung -------------------------------------------------------
     def auswerten(self):
         k = self.konfig
-        gegengleis, la_beachten = k.get("gegengleis", False), k.get("la_beachten", True)
+        la_beachten = k.get("la_beachten", True)
+        gegengleis, gleis_info = self.gleis_wahl()
         r = {"info": [], "warnung": [], "vorschau": [], "halt": None, "halt_weiter": None,
              "caps": [], "la": None}
         r["v_ist"] = abs(self.v) * MS if self.v is not None else None
@@ -1038,23 +1255,32 @@ class Zustand:
             mb = self.zi(0x000C) or 0
             lm1000, lm500 = self.zi(0x0005) or 0, self.zi(0x000A) or 0
             befehl = self.zi(0x000B) or 0
+            sys_name, sys_herkunft = self.pzb_system()
+            sysd = PZB_SYSTEME[sys_name]
+            r["info"].append(f"Bremskurven: {sysd['info']} ({sys_herkunft})")
             if werte:
                 name, vmax, v1000, v500 = werte
+                if sysd["art"] == "punkt":
+                    v1000, v500 = PZB_PUNKT_1000[zugart][0], PZB_PUNKT_500[zugart]
                 txt = [f"PZB Zugart {name}"]
-                r["caps"].append((vmax, f"PZB Zugart {name}"))
+                if sysd["vmax"]:
+                    r["caps"].append((vmax, f"PZB Zugart {name}"))
                 for typ, label in (("1000", "PZB 1000 Hz"), ("500", "PZB 500 Hz")):
                     k = self.kurven.get(typ)
                     if k and k["ist"]:
                         s_rel, _, t_rel = k["ist"][-1]
-                        r["caps"].append((self.v_ueberwachung(k, s_rel, t_rel), label + "-Kurve"))
-                        txt.append(f"{typ} Hz")
-                if "1000" not in self.kurven and (lm1000 or mb in (1, 3)):
+                        v_ue = self.v_ueberwachung(k, s_rel, t_rel)
+                        if v_ue is not None:
+                            art = "-Prüfung" if sysd["art"] == "punkt" else "-Kurve"
+                            r["caps"].append((v_ue, label + art))
+                            txt.append(f"{typ} Hz")
+                if "1000" not in self.kurven and (lm1000 or mb in (1, 3)) and sysd["art"] == "kurve":
                     r["caps"].append((v1000, "PZB 1000 Hz")); txt.append("1000 Hz")
-                if "500" not in self.kurven and (lm500 or mb == 4):
+                if "500" not in self.kurven and (lm500 or mb == 4) and sysd["art"] == "kurve":
                     r["caps"].append((v500, "PZB 500 Hz")); txt.append("500 Hz")
-                if mb in (2, 3):
+                if sysd["restriktiv"] and mb in (2, 3):
                     r["caps"].append((PZB_RESTRIKTIV, "PZB restriktiv")); txt.append("restriktiv")
-                if mb == 4:
+                if sysd["restriktiv"] and mb == 4:
                     r["caps"].append((PZB_RESTRIKTIV_500, "PZB restriktiv 500 Hz"))
                 if befehl:
                     r["caps"].append((PZB_BEFEHL, "PZB Befehl 40")); txt.append("Befehl")
@@ -1072,6 +1298,7 @@ class Zustand:
         # ---- Buchfahrplan --------------------------------------------------
         pos = self.laufweg.jetzt(self.gesamtweg)
         r["pos"] = pos
+        r["gleis"] = gleis_info
         fpl_kmh = None
         if self.fpl and pos is not None:
             werte = [v for v in (self.fpl.vmax_bei(pos, gegengleis),
@@ -1131,7 +1358,8 @@ class Zustand:
         """Welche PZB-Daten kommen von Zusi an? (für die Fehlersuche)"""
         if self.zb_raw is None:
             return "Zusi sendet keinen Knoten 'Status Zugbeeinflussung'."
-        teile = [f"Bauart: {self.bauart or '?'}"]
+        sys_name, herkunft = self.pzb_system()
+        teile = [f"Bauart: {self.bauart or '?'}", f"Kurven: {sys_name} ({herkunft})"]
         namen = ((0x0002, "Zustand"), (0x0005, "LM 1000 Hz"), (0x000A, "LM 500 Hz"),
                  (0x000B, "LM Befehl"), (0x0009, "Hupe"), (0x000C, "Melderbild"))
         for aid, name in namen:
@@ -1197,6 +1425,9 @@ class Zustand:
         z.append(f"Gesamtweg {self.gesamtweg}  km {self.km}  Laufweg {self.laufweg.jetzt(self.gesamtweg)}"
                  f"  kalibriert {self.laufweg.kalibriert}  Zuglänge {self.zuglaenge()}")
         z.append(f"Strecke {self.v_strecke}  Uhr {self.uhrzeit_text()}  Datum {self.datum_text()}")
+        z.append(f"Gleis: Auswahl {self.konfig.get('gleis', 'Automatisch')}  "
+                 f"Erkennung {'Gegengleis' if self.gleis.gegengleis else 'Regelgleis'}"
+                 f" (sicher: {self.gleis.erkannt}) – {self.gleis.grund}")
         z.append(f"Signal: Pfad Geschw. {self.sig.pfad_speed()}  Pfad Entf. {self.sig.pfad_dist()}"
                  f"  Pakete {self.sig.empfangen}  aktuell {self.sig_aktuell}")
         z.append(f"Signal aktuell: {self.sig_aktuell} ({self.sig_art}) Grund: {self.sig_grund}")
@@ -1723,16 +1954,27 @@ if tk is not None:
                 self.werte.config(text="Erkennung über die PZB-Leuchtmelder 1000 Hz / 500 Hz / "
                                        "Befehl und den Zwangsbremsgrund 2000 Hz.")
                 return
-            zu_schnell = k["laufend"] and k["v"] > k["v_ue"] + 0.5
+            zu_schnell = k["warn"]
             if k["laufend"]:
                 self.kopf.config(text=("⚠ ZU SCHNELL – sofort bremsen!  " if zu_schnell else "")
                                  + k["text"], fg=ROT if zu_schnell else GELB)
                 rest = f"noch {meter(k['rest_m'])}"
-                if k["rest_t"] is not None and k["rest_t"] > 0:
-                    rest += f" / Rampe noch {k['rest_t']:.0f} s"
-                prognose = ("\nKurve voraus: Prognose bei gleichbleibender Geschwindigkeit"
-                            if k["typ"] == "1000" and k["rest_t"] else "")
-                self.werte.config(text=f"Ist {k['v']:5.0f} km/h   V-Überwachung {k['v_ue']:5.0f} km/h"
+                if k["art"] == "punkt":
+                    if k["rest_t"]:
+                        rest = f"Prüfung in {k['rest_t']:.0f} s"
+                    elif k["v_ue"] is None:
+                        rest = "Prüfung erfolgt – keine Überwachung mehr"
+                    v_txt = (f"Prüfgeschwindigkeit {k['v_ue']:5.0f} km/h" if k["v_ue"] is not None
+                             else "Prüfgeschwindigkeit   –  ")
+                    prognose = ("\nPrüfpunkt voraus: Prognose bei gleichbleibender Geschwindigkeit"
+                                if k["typ"] == "1000" and k["rest_t"] else "")
+                else:
+                    if k["rest_t"] is not None and k["rest_t"] > 0:
+                        rest += f" / Rampe noch {k['rest_t']:.0f} s"
+                    v_txt = f"V-Überwachung {k['v_ue']:5.0f} km/h"
+                    prognose = ("\nKurve voraus: Prognose bei gleichbleibender Geschwindigkeit"
+                                if k["typ"] == "1000" and k["rest_t"] else "")
+                self.werte.config(text=f"Ist {k['v']:5.0f} km/h   {v_txt}"
                                        f"   Ziel {k['v_ende']} km/h   {rest}{prognose}")
             else:
                 self.kopf.config(text=f"Beendet: {k['text']}", fg=DIM)
@@ -1757,7 +1999,7 @@ if tk is not None:
             for s in range(0, int(L) + 1, schritt_s):
                 c.create_line(X(s), o, X(s), H - u, fill="#21262d")
                 c.create_text(X(s), H - u + 10, text=f"{s} m", fill=DIM, font=("Segoe UI", 8))
-            if k["typ"] == "1000":                   # 700-m-Marke (Befreiung möglich)
+            if k["typ"] == "1000" and k["art"] == "kurve":   # 700-m-Marke (Befreiung möglich)
                 c.create_line(X(PZB_1000_WIRKSAM), o, X(PZB_1000_WIRKSAM), H - u,
                               fill="#6e7681", dash=(4, 3))
                 c.create_text(X(PZB_1000_WIRKSAM) + 3, o + 24, text="700 m", fill=DIM,
@@ -1770,12 +2012,20 @@ if tk is not None:
                 c.create_line(*[p for s, v in k["kurve"] for p in (X(s), Y(max(v - 5, 0)))],
                               fill=GELB, dash=(3, 3), width=1)
                 c.create_line(*pts, fill=ROT, width=2)
+            # Punktprüfungen (I 54 / I 60): roter Prüfbalken am Prüfort
+            for s_p, v_p, txt_p in k["punkte"]:
+                xp = X(s_p)
+                c.create_line(xp, Y(v_p), xp, H - u, fill=ROT, dash=(4, 3))
+                c.create_line(xp - 14, Y(v_p), xp + 14, Y(v_p), fill=ROT, width=4)
+                c.create_text(min(xp + 18, W - r_ - 90), Y(v_p) - 10,
+                              text=f"{txt_p}: ≤ {v_p} km/h", fill=ROT, anchor="w",
+                              font=("Segoe UI", 8, "bold"))
             # Ist-Verlauf (weiß) und aktuelle Position
             ist = [p for s, v in k["ist"][::max(1, len(k["ist"]) // 400)] for p in (X(s), Y(v))]
             if len(ist) >= 4:
                 c.create_line(*ist, fill="#ffffff", width=2)
             x, y = X(k["s"]), Y(k["v"])
-            farbe = ROT if k["v"] > k["v_ue"] + 0.5 else "#ffffff"
+            farbe = ROT if k["warn"] else "#ffffff"
             c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=farbe, outline="#000")
             # Legende
             breiten = (("Überwachung", ROT, 105), ("Empfehlung −5 km/h", GELB, 140),
@@ -1840,15 +2090,39 @@ if tk is not None:
 
             opt = tk.Frame(self, bg=BG, padx=12)
             opt.pack(fill="x")
-            self.ggl = tk.BooleanVar(value=self.konfig["gegengleis"])
+            tk.Label(opt, text="Gleis:", bg=BG, fg=FG).pack(side="left")
+            gw = self.konfig.get("gleis", "Automatisch")
+            self.gleis_var = tk.StringVar(value=gw if gw in GLEIS_AUSWAHL else "Automatisch")
+            cbg = ttk.Combobox(opt, textvariable=self.gleis_var, values=GLEIS_AUSWAHL,
+                               state="readonly", width=12)
+            cbg.pack(side="left", padx=(4, 16))
+            cbg.bind("<<ComboboxSelected>>",
+                     lambda e: self._opt("gleis", self.gleis_var.get()))
             self.la = tk.BooleanVar(value=self.konfig["la_beachten"])
-            for text, var, key in (("Fahrt auf Gegengleis", self.ggl, "gegengleis"),
-                                   ("Langsamfahrstellen aus Streckenwert erkennen",
-                                    self.la, "la_beachten")):
+            for text, var, key in (("Langsamfahrstellen aus Streckenwert erkennen",
+                                    self.la, "la_beachten"),):
                 tk.Checkbutton(opt, text=text, variable=var, bg=BG, fg=FG, selectcolor=PANEL,
                                activebackground=BG, activeforeground=FG,
                                command=lambda v=var, k=key: self._opt(k, v.get())
                                ).pack(side="left", padx=(0, 12))
+
+            opt2 = tk.Frame(self, bg=BG, padx=12)
+            opt2.pack(fill="x", pady=(2, 0))
+            tk.Label(opt2, text="PZB-Bremskurven:", bg=BG, fg=FG).pack(side="left")
+            wahl = self.konfig.get("pzb_system", "Automatisch")
+            self.pzb_sys = tk.StringVar(value=wahl if wahl in PZB_SYSTEM_AUSWAHL else "Automatisch")
+            cb = ttk.Combobox(opt2, textvariable=self.pzb_sys, values=PZB_SYSTEM_AUSWAHL,
+                              state="readonly", width=16)
+            cb.pack(side="left", padx=4)
+            cb.bind("<<ComboboxSelected>>",
+                    lambda e: self._opt("pzb_system", self.pzb_sys.get()))
+            self.pzb_sys_lbl = tk.Label(opt2, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
+            self.pzb_sys_lbl.pack(side="left", padx=6)
+
+            opt3 = tk.Frame(self, bg=BG, padx=12)
+            opt3.pack(fill="x", pady=(2, 0))
+            self.gleis_lbl = tk.Label(opt3, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
+            self.gleis_lbl.pack(side="left")
 
             # ---- scrollbarer Anzeigebereich ----
             sf = ScrollFrame(self)
@@ -1991,6 +2265,11 @@ if tk is not None:
                                if r["km"] is not None else "–")
             self.uhr_lbl.config(text=r["uhr"] or "--:--:--")
             self.datum_lbl.config(text=r["datum"])
+            sys_name, herkunft = self.z.pzb_system()
+            self.pzb_sys_lbl.config(text=f"aktiv: {sys_name} – {herkunft}")
+            g = r.get("gleis")
+            self.gleis_lbl.config(text=f"Gleis: {g}" if g else "",
+                                  fg=ORANGE if g and g.startswith("Gegengleis") else DIM)
 
             rang = "\n".join(f"{n}: {w if w is not None else '–'}" for n, w in r["rang"])
             if v_erl is None:
