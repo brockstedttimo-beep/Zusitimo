@@ -42,7 +42,7 @@
 # ==============================================================================
 
 """
-Zusi 3 Geschwindigkeitsanzeige (TCP) – Version 6.2
+Zusi 3 Geschwindigkeitsanzeige (TCP) – Version 6.4
 
 Zeigt live aus Zusi 3 an:
   * gefahrene Geschwindigkeit, Streckenkilometer, Zusi-Uhrzeit
@@ -59,8 +59,11 @@ Nur Python-Standardbibliothek (tkinter, socket, struct, threading, xml, json).
 Start:  python zusi_tacho.py        (Zusi-TCP-Server, Standard-Port 1436)
 """
 
+import csv
 import math
 import queue
+import re
+import zlib
 import socket
 import struct
 import threading
@@ -79,7 +82,7 @@ except ImportError:        # pragma: no cover
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 1436
 CLIENT_NAME = "Python Zusi-Tacho"
-CLIENT_VERSION = "6.2"
+CLIENT_VERSION = "6.4"
 
 VORSCHAU_SPEED_M = 2000     # Vorschau nächste Geschwindigkeit
 VORSCHAU_HALT_M = 3000      # Vorschau nächster Halt
@@ -103,7 +106,8 @@ FTD_IDS = (ID_GESCHWINDIGKEIT, ID_UHR_STUNDE, ID_UHR_MINUTE, ID_UHR_SEKUNDE,
            ID_STATUS_SIFA, ID_STATUS_ZUGBEEINFLUSSUNG, ID_STATUS_SIGNALE)
 
 # Programmdaten: 1 Zugdatei, 2 Zugnummer, 3 Ladepause, 4 Buchfahrplan (XML)
-PROG_IDS = (0x0001, 0x0002, 0x0003, 0x0004)
+# 0x0014 = La-Rohdatei (XML), 0x0015 = Streckennummerndatei (XML) – Test für La-Vorschau
+PROG_IDS = (0x0001, 0x0002, 0x0003, 0x0004, 0x0014, 0x0015)
 
 # Einstellungen werden neben dem Programm gespeichert
 import json as _json
@@ -505,6 +509,9 @@ class Buchfahrplan:
             e = z.find("FplName")
             if e is not None and e.get("FplNameText"):
                 row["name"] = last_name = e.get("FplNameText")
+            e = z.find("FplNameRechts")
+            if e is not None and e.get("FplNameText"):
+                row["name_r"] = e.get("FplNameText")
             e = z.find("FplAnk")
             if e is not None and e.get("Ank"):
                 row["ank"] = e.get("Ank")
@@ -672,6 +679,689 @@ class Laufweg:
             self.offset = gesamtweg - best
 
 
+
+# ==========================================================================
+# La (Zusammenstellung der vorübergehenden Langsamfahrstellen)
+# Zusi zeigt echte Langsamfahrstellen erst an, wenn man drin ist. Darum liest
+# Zusi Tacho das La-Heft (PDF) ein, speichert die Einträge in zusi_la.csv und
+# kündigt sie 2 km vorher an.
+# ==========================================================================
+LA_DATEI = _os.path.join(_os.path.dirname(KONFIG_DATEI), "zusi_la.csv")
+
+
+class PdfText:
+    """Sehr kleiner PDF-Textleser (nur Standardbibliothek).
+    Liefert je Seite Textstücke mit Position: (x0, x1, y, schriftgröße, text).
+    Ausgelegt auf PDFs aus LibreOffice/Word (Flate, TrueType/Type0 mit ToUnicode)."""
+
+    def __init__(self, data: bytes):
+        self.d = data
+        self.objs = {}
+        for m in re.finditer(rb"(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj", data, re.S):
+            self.objs[int(m.group(1))] = m.group(3)
+        self._objstreams()
+        self._fontcache = {}
+
+    # ---- Grundlagen ---------------------------------------------------
+    def _objstreams(self):
+        for num, body in list(self.objs.items()):
+            if b"/ObjStm" not in body:
+                continue
+            try:
+                raw = self.stream(body)
+                n = int(re.search(rb"/N\s+(\d+)", body).group(1))
+                first = int(re.search(rb"/First\s+(\d+)", body).group(1))
+                kopf = raw[:first].split()
+                for i in range(n):
+                    onum, off = int(kopf[2 * i]), int(kopf[2 * i + 1])
+                    ende = int(kopf[2 * i + 3]) if i + 1 < n else len(raw) - first
+                    self.objs.setdefault(onum, raw[first + off:first + ende])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def obj(self, ref):
+        if isinstance(ref, int):
+            return self.objs.get(ref, b"")
+        m = re.match(rb"\s*(\d+)\s+\d+\s+R", ref)
+        return self.objs.get(int(m.group(1)), b"") if m else ref
+
+    def stream(self, body):
+        m = re.search(rb"stream\r?\n", body)
+        if not m:
+            return b""
+        raw = body[m.end():]
+        e = raw.rfind(b"endstream")
+        if e >= 0:
+            raw = raw[:e]
+        raw = raw.rstrip(b"\r\n")
+        dic = body[:m.start()]
+        if b"FlateDecode" in dic:
+            try:
+                return zlib.decompress(raw)
+            except zlib.error:
+                return zlib.decompressobj().decompress(raw)
+        return raw
+
+    @staticmethod
+    def _dict_eintrag(dic, key):
+        """Wert eines Dictionary-Eintrags: Referenz, <<...>> oder [...]."""
+        m = re.search(rb"/" + key + rb"(?![A-Za-z])\s*", dic)
+        if not m:
+            return None
+        rest = dic[m.end():]
+        r = re.match(rb"(\d+\s+\d+\s+R)", rest)
+        if r:
+            return r.group(1)
+        if rest.startswith(b"<<"):
+            tiefe, i = 0, 0
+            while i < len(rest):
+                if rest[i:i + 2] == b"<<":
+                    tiefe += 1; i += 2; continue
+                if rest[i:i + 2] == b">>":
+                    tiefe -= 1; i += 2
+                    if tiefe == 0:
+                        return rest[:i]
+                    continue
+                i += 1
+        if rest.startswith(b"["):
+            return rest[:rest.index(b"]") + 1]
+        r = re.match(rb"([^\s/<>\[\]]+)", rest)
+        return r.group(1) if r else None
+
+    def _aufloesen(self, wert):
+        while wert is not None and re.fullmatch(rb"\s*\d+\s+\d+\s+R\s*", wert):
+            wert = self.obj(wert)
+        return wert
+
+    # ---- Seiten ---------------------------------------------------------
+    def seiten(self):
+        wurzel = None
+        for body in self.objs.values():
+            if re.search(rb"/Type\s*/Catalog", body):
+                wurzel = self._aufloesen(self._dict_eintrag(body, b"Pages"))
+                break
+        out = []
+
+        def lauf(knoten, res_erbe):
+            res = self._dict_eintrag(knoten, b"Resources") or res_erbe
+            if re.search(rb"/Type\s*/Pages", knoten):
+                kids = self._dict_eintrag(knoten, b"Kids") or b"[]"
+                for r in re.findall(rb"\d+\s+\d+\s+R", kids):
+                    lauf(self.obj(r), res)
+            else:
+                out.append((knoten, res))
+        if wurzel:
+            lauf(wurzel, None)
+        else:   # Notlösung: alle Page-Objekte in Dateireihenfolge
+            for body in self.objs.values():
+                if re.search(rb"/Type\s*/Page(?!s)", body):
+                    out.append((body, self._dict_eintrag(body, b"Resources")))
+        return out
+
+    def _fonts(self, res):
+        res = self._aufloesen(res) or b""
+        fd = self._aufloesen(self._dict_eintrag(res, b"Font")) or b""
+        fonts = {}
+        for name, ref in re.findall(rb"/([^\s/<>\[\]]+)\s+(\d+\s+\d+\s+R)", fd):
+            key = ref
+            if key not in self._fontcache:
+                self._fontcache[key] = self._font_laden(self.obj(ref))
+            fonts[name] = self._fontcache[key]
+        return fonts
+
+    def _font_laden(self, body):
+        f = {"map": {}, "zwei": b"Type0" in body, "w": {}, "first": 0, "dw": 1000}
+        tu = self._dict_eintrag(body, b"ToUnicode")
+        if tu:
+            cmap = self.stream(self.obj(tu))
+            for blk in re.findall(rb"beginbfchar(.*?)endbfchar", cmap, re.S):
+                for a, b in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", blk):
+                    f["map"][int(a, 16)] = bytes.fromhex(b.decode()).decode("utf-16-be", "replace")
+            for blk in re.findall(rb"beginbfrange(.*?)endbfrange", cmap, re.S):
+                for a, b, c in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(<[0-9A-Fa-f]+>|\[[^\]]*\])", blk):
+                    lo, hi = int(a, 16), int(b, 16)
+                    if c.startswith(b"["):
+                        for i, h in enumerate(re.findall(rb"<([0-9A-Fa-f]+)>", c)):
+                            f["map"][lo + i] = bytes.fromhex(h.decode()).decode("utf-16-be", "replace")
+                    else:
+                        start = int(c[1:-1], 16)
+                        for i in range(hi - lo + 1):
+                            f["map"][lo + i] = chr(start + i)
+        if not f["zwei"]:
+            fc = self._dict_eintrag(body, b"FirstChar")
+            f["first"] = int(fc) if fc and fc.isdigit() else 0
+            w = self._aufloesen(self._dict_eintrag(body, b"Widths"))
+            if w:
+                f["w"] = {f["first"] + i: float(x) for i, x in enumerate(re.findall(rb"-?[\d.]+", w))}
+        else:
+            df = self._aufloesen(self._dict_eintrag(body, b"DescendantFonts")) or b""
+            r = re.search(rb"\d+\s+\d+\s+R", df)
+            if r:
+                cid = self.obj(r.group(0))
+                dw = self._dict_eintrag(cid, b"DW")
+                f["dw"] = float(dw) if dw else 1000.0
+                w = self._aufloesen(self._dict_eintrag(cid, b"W")) or b""
+                toks = re.findall(rb"\[|\]|-?[\d.]+", w[1:-1] if w.startswith(b"[") else w)
+                i = 0
+                while i < len(toks):
+                    c1 = int(float(toks[i]))
+                    if i + 1 < len(toks) and toks[i + 1] == b"[":
+                        j = i + 2
+                        k = 0
+                        while toks[j] != b"]":
+                            f["w"][c1 + k] = float(toks[j]); j += 1; k += 1
+                        i = j + 1
+                    elif i + 2 < len(toks):
+                        c2, wv = int(float(toks[i + 1])), float(toks[i + 2])
+                        for c in range(c1, c2 + 1):
+                            f["w"][c] = wv
+                        i += 3
+                    else:
+                        break
+        return f
+
+    # ---- Inhalt -----------------------------------------------------------
+    _TOK = re.compile(rb"\s*(?:(\((?:\\.|[^\\)])*\))|(<[0-9A-Fa-f\s]*>)|(\[)|(\])|(/[^\s/<>\[\]()]+)|"
+                      rb"(-?\d*\.?\d+)|([A-Za-z'\"*]+)|(<<|>>)|(%[^\n]*))", re.S)
+
+    @staticmethod
+    def _lit(s):
+        s = s[1:-1]
+        out, i = bytearray(), 0
+        esc = {b"n": 10, b"r": 13, b"t": 9, b"b": 8, b"f": 12}
+        while i < len(s):
+            c = s[i:i + 1]
+            if c == b"\\":
+                n = s[i + 1:i + 2]
+                if n in esc:
+                    out.append(esc[n]); i += 2
+                elif n.isdigit():
+                    m = re.match(rb"[0-7]{1,3}", s[i + 1:])
+                    out.append(int(m.group(0), 8) & 255); i += 1 + len(m.group(0))
+                elif n in (b"\n", b"\r"):
+                    i += 2
+                else:
+                    out += n; i += 2
+            else:
+                out += c; i += 1
+        return bytes(out)
+
+    def seiten_text(self):
+        """-> Liste je Seite: [(x0, x1, y, size, text), ...] (y von oben nach unten wachsend)."""
+        alle = []
+        for knoten, res in self.seiten():
+            fonts = self._fonts(res)
+            mb = self._dict_eintrag(knoten, b"MediaBox")
+            hoehe = 842.0
+            if mb:
+                z = re.findall(rb"-?[\d.]+", self._aufloesen(mb) or b"")
+                if len(z) == 4:
+                    hoehe = float(z[3])
+            cont = self._dict_eintrag(knoten, b"Contents")
+            daten = b""
+            if cont:
+                cont = self._aufloesen(cont) if not cont.startswith(b"[") else cont
+                if cont.startswith(b"["):
+                    for r in re.findall(rb"\d+\s+\d+\s+R", cont):
+                        daten += self.stream(self.obj(r)) + b"\n"
+                else:
+                    daten = self.stream(cont)
+            alle.append(self._interpretieren(daten, fonts, hoehe))
+        return alle
+
+    def _interpretieren(self, daten, fonts, hoehe):
+        out = []
+        ctm = [1, 0, 0, 1, 0, 0]
+        stapel = []
+        tm = lm = [1, 0, 0, 1, 0, 0]
+        font, fs, tc, tw, th, tl, rise = None, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0
+        ops = []
+
+        def mul(a, b):
+            return [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3],
+                    a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
+                    a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+
+        def zeigen(roh):
+            nonlocal tm
+            if font is None:
+                return
+            if font["zwei"]:
+                codes = [int.from_bytes(roh[i:i + 2], "big") for i in range(0, len(roh) - 1, 2)]
+            else:
+                codes = list(roh)
+            txt = []
+            m = mul([fs * th, 0, 0, fs, 0, rise], mul(tm, ctm))
+            x0 = m[4]
+            y = m[5]
+            breite = 0.0
+            for c in codes:
+                ch = font["map"].get(c, chr(c) if not font["zwei"] else "")
+                txt.append(ch)
+                w = font["w"].get(c, font["dw"] if font["zwei"] else 500.0) / 1000.0
+                dx = (w * fs + tc + (tw if ch == " " else 0.0)) * th
+                breite += dx
+            tm = mul([1, 0, 0, 1, breite, 0], tm)
+            m2 = mul([fs * th, 0, 0, fs, 0, rise], mul(tm, ctm))
+            groesse = abs(fs * mul(tm, ctm)[3]) or fs
+            out.append((x0, m2[4], hoehe - y, groesse, "".join(txt)))
+
+        for m in self._TOK.finditer(daten):
+            lit, hx, auf, zu, name, zahl, op, dic, kom = m.groups()
+            if kom or dic:
+                continue
+            if lit is not None:
+                ops.append(("s", self._lit(lit)))
+            elif hx is not None:
+                h = re.sub(rb"\s", b"", hx[1:-1])
+                if len(h) % 2:
+                    h += b"0"
+                ops.append(("s", bytes.fromhex(h.decode())))
+            elif auf:
+                ops.append(("[", None))
+            elif zu:
+                arr = []
+                while ops and ops[-1][0] != "[":
+                    arr.insert(0, ops.pop())
+                if ops:
+                    ops.pop()
+                ops.append(("a", arr))
+            elif name is not None:
+                ops.append(("n", name[1:]))
+            elif zahl is not None:
+                ops.append(("z", float(zahl)))
+            elif op is not None:
+                a = [v for _, v in ops]
+                ops = []
+                o = op
+                try:
+                    if o == b"q":
+                        stapel.append(ctm[:])
+                    elif o == b"Q":
+                        ctm = stapel.pop() if stapel else ctm
+                    elif o == b"cm" and len(a) >= 6:
+                        ctm = mul([float(x) for x in a[-6:]], ctm)
+                    elif o == b"BT":
+                        tm = lm = [1, 0, 0, 1, 0, 0]
+                    elif o == b"Tf" and len(a) >= 2:
+                        font = fonts.get(a[-2]) or {"map": {}, "zwei": False, "w": {}, "dw": 500}
+                        fs = float(a[-1])
+                    elif o == b"Tc":
+                        tc = float(a[-1])
+                    elif o == b"Tw":
+                        tw = float(a[-1])
+                    elif o == b"Tz":
+                        th = float(a[-1]) / 100.0
+                    elif o == b"TL":
+                        tl = float(a[-1])
+                    elif o == b"Ts":
+                        rise = float(a[-1])
+                    elif o == b"Td":
+                        lm = mul([1, 0, 0, 1, float(a[-2]), float(a[-1])], lm); tm = lm
+                    elif o == b"TD":
+                        tl = -float(a[-1])
+                        lm = mul([1, 0, 0, 1, float(a[-2]), float(a[-1])], lm); tm = lm
+                    elif o == b"Tm" and len(a) >= 6:
+                        lm = tm = [float(x) for x in a[-6:]]
+                    elif o == b"T*":
+                        lm = mul([1, 0, 0, 1, 0, -tl], lm); tm = lm
+                    elif o == b"Tj":
+                        zeigen(a[-1])
+                    elif o == b"'":
+                        lm = mul([1, 0, 0, 1, 0, -tl], lm); tm = lm; zeigen(a[-1])
+                    elif o == b'"':
+                        tw, tc = float(a[-3]), float(a[-2])
+                        lm = mul([1, 0, 0, 1, 0, -tl], lm); tm = lm; zeigen(a[-1])
+                    elif o == b"TJ":
+                        for typ, v in a[-1]:
+                            if typ == "s":
+                                zeigen(v)
+                            elif typ == "z":
+                                tm = mul([1, 0, 0, 1, -v / 1000.0 * fs * th, 0], tm)
+                except (IndexError, ValueError, TypeError):
+                    pass
+        return out
+
+    @staticmethod
+    def zeilen(stuecke, toleranz=1.5):
+        """Textstücke zu Zeilen und Wörtern zusammenfassen.
+        -> [(y, [(x0, x1, text), ...]), ...] von oben nach unten."""
+        stuecke = sorted(stuecke, key=lambda s: (round(s[2], 1), s[0]))
+        zeilen = []
+        for x0, x1, y, size, t in stuecke:
+            if not t.strip() and not zeilen:
+                continue
+            for z in zeilen:
+                if abs(z[0] - y) <= toleranz:
+                    z[1].append((x0, x1, size, t))
+                    break
+            else:
+                zeilen.append([y, [(x0, x1, size, t)]])
+        out = []
+        for y, teile in sorted(zeilen, key=lambda z: z[0]):
+            teile.sort(key=lambda s: s[0])
+            woerter = []
+            for x0, x1, size, t in teile:
+                if woerter and x0 - woerter[-1][1] < max(size * 0.25, 1.0):
+                    a = woerter[-1]
+                    woerter[-1] = (a[0], x1, a[2] + t)
+                else:
+                    woerter.append((x0, x1, t))
+            woerter = [(a, b, t.strip()) for a, b, t in woerter if t.strip()]
+            if woerter:
+                out.append((y, woerter))
+        return out
+
+
+# Referenz-Layout des Zusi-La-Hefts: Mitte der Spaltennummern 1..8 und Spaltengrenzen
+LA_REF_MITTEN = [39, 85, 150, 203, 250, 286, 315, 360]
+LA_REF_GRENZEN = [50, 120, 183, 229, 272, 300, 330]
+LA_KOPFWOERTER = {"Lfd.", "In Betriebsstelle", "Ortsangabe", "Geschwin-", "Uhrzeit", "In", "Außer",
+                  "Gründe und", "Nr.", "oder", "digkeit", "Kraft", "sonstige", "zwischen den",
+                  "Besonder-", "betroffene", "ab", "Angaben", "Betriebsstellen", "heiten", "Züge"}
+LA_FELDER = ["Schluessel", "Nr", "Strecke", "Streckenname", "Betriebsstellen", "km_von", "km_bis",
+             "Laenge_m", "v_kmh", "Besonderheit", "Gleis", "Bedingung", "In_Kraft", "Ausser_Kraft",
+             "Gruende", "Neu", "Aktiv", "Quelle"]
+
+
+def _spaltengrenzen(mitten):
+    g = []
+    for i, ref in enumerate(LA_REF_GRENZEN):
+        r0, r1 = LA_REF_MITTEN[i], LA_REF_MITTEN[i + 1]
+        m0, m1 = mitten[i], mitten[i + 1]
+        g.append(m0 + (ref - r0) * (m1 - m0) / (r1 - r0))
+    return g
+
+
+def _zellen_text(zeilen):
+    """Zeilen einer Zelle zusammenfügen: Trennstriche am Zeilenende auflösen."""
+    out = ""
+    for t in zeilen:
+        t = t.strip()
+        if not t:
+            continue
+        if not out:
+            out = t
+        elif t == "-":
+            out += " -"
+        elif out.endswith(" -"):
+            out += " " + t
+        elif out.endswith("-") and t[:1].islower():
+            out = out[:-1] + t
+        else:
+            out += " " + t
+    return out
+
+
+def _datum(t):
+    return re.sub(r"(\d\d\.\d\d\.)\s+(\d\d)\b", r"\1\2", t).strip()
+
+
+def _km(t):
+    try:
+        return float(t.replace(",", "."))
+    except ValueError:
+        return None
+
+
+def la_gleis(bedingung):
+    b = (bedingung or "").lower()
+    if "gegenri" in b or "gegengl" in b:
+        return "Gegengleis"
+    if "regelgl" in b or "dchg hgl" in b:
+        return "Regelgleis"
+    return "alle"
+
+
+def la_schluessel(e):
+    """Eindeutiger Schlüssel eines Eintrags – zum Abgleich beim Import."""
+    v = e.get("v_kmh") or (e.get("Besonderheit") or "")[:20]
+    return f"{e.get('Strecke', '')}|{e.get('km_von', '')}|{e.get('km_bis', '')}|{v}|{e.get('Gleis', '')}"
+
+
+def la_aus_pdf(pdf_text_cls, daten: bytes):
+    """-> (eintraege, ausgabe_text). eintraege = Liste von dicts mit LA_FELDER."""
+    pdf = pdf_text_cls(daten)
+    seiten = pdf.seiten_text()
+    ausgabe = ""
+    eintraege = []
+    strecke, streckenname = "", ""
+    for si, stuecke in enumerate(seiten):
+        zeilen = pdf.zeilen(stuecke)
+        if si == 0:
+            txt = " ".join(t for _, w in zeilen for _, _, t in w)
+            m = re.search(r"(\d+\.\s*Ausgabe\s*\d{4})", txt)
+            g = re.search(r"Gültig ab\s*([^,]+?\d{4})", txt)
+            ausgabe = " ".join(x for x in (m and m.group(1), g and "gültig ab " + g.group(1)) if x)
+        kopf_y, mitten = None, None
+        for y, w in zeilen:
+            if len(w) == 8 and [t for _, _, t in w] == list("12345678"):
+                kopf_y, mitten = y, [(a + b) / 2 for a, b, _ in w]
+                break
+        if mitten is None:
+            continue
+        grenzen = _spaltengrenzen(mitten)
+        # Zeilen nach dem Kopf, ohne Spaltenüberschriften
+        daten_z = [(y, w) for y, w in zeilen if y > kopf_y + 1
+                   and not all(t in LA_KOPFWOERTER for _, _, t in w)]
+        # in Blöcke zerlegen (größerer Zeilenabstand = neuer Eintrag)
+        bloecke, akt, letzt_y = [], [], None
+        for y, w in daten_z:
+            ist_kopf = (w[0][1] < grenzen[0] + 10 and re.fullmatch(r"\d+[a-z]?", w[0][2])
+                        and len(w) >= 2 and w[1][0] > grenzen[0] + 5 and w[1][0] < grenzen[1]
+                        and w[0][2] not in ("+",) and w[1][1] > grenzen[2])
+            if ist_kopf or (letzt_y is not None and y - letzt_y > 11.5):
+                if akt:
+                    bloecke.append(akt)
+                akt = []
+            akt.append((y, w, bool(ist_kopf)))
+            letzt_y = y
+        if akt:
+            bloecke.append(akt)
+        for blk in bloecke:
+            if blk[0][2]:     # Streckenkopf (evtl. über 2 Zeilen)
+                w = blk[0][1]
+                strecke = w[0][2]
+                streckenname = _zellen_text([" ".join(t for _, _, t in w[1:])] +
+                                            [" ".join(t for _, _, t in ww) for _, ww, _ in blk[1:]])
+                continue
+            spalten = [[] for _ in range(8)]
+            for y, w, _ in blk:
+                proz = [[] for _ in range(8)]
+                for x0, x1, t in w:
+                    i = sum(1 for g in grenzen if x0 >= g - 2)
+                    proz[i].append(t)
+                for i in range(8):
+                    if proz[i]:
+                        spalten[i].append(" ".join(proz[i]))
+            nr_txt = " ".join(spalten[0])
+            nr = re.search(r"\d+", nr_txt)
+            if not nr and not spalten[2]:
+                continue
+            e = {k: "" for k in LA_FELDER}
+            e["Nr"] = nr.group(0) if nr else ""
+            e["Neu"] = "1" if "+" in nr_txt else ""
+            e["Strecke"], e["Streckenname"] = strecke, streckenname
+            e["Betriebsstellen"] = _zellen_text(spalten[1])
+            ort = " ".join(spalten[2])
+            m = re.search(r"(\d+,\d+)\s*[–\-]\s*(\d+,\d+)", ort)
+            if m:
+                e["km_von"], e["km_bis"] = m.group(1), m.group(2)
+            else:
+                m = re.search(r"(\d+,\d+)", ort)
+                if m:
+                    e["km_von"] = e["km_bis"] = m.group(1)
+            m = re.search(r"(\d+)\s*m\b", ort)
+            if m:
+                e["Laenge_m"] = m.group(1)
+            rest_ort = re.sub(r"(\d+,\d+)\s*[–\-]\s*(\d+,\d+)|\d+,\d+|\d+\s*m\b", "", ort).strip()
+            sp4 = _zellen_text(spalten[3])
+            if re.fullmatch(r"\d{1,3}", sp4):
+                e["v_kmh"] = sp4
+            else:
+                e["Besonderheit"] = sp4
+            if rest_ort:
+                e["Besonderheit"] = (e["Besonderheit"] + " (" + rest_ort + ")").strip()
+            e["Bedingung"] = _zellen_text(spalten[4])
+            e["Gleis"] = la_gleis(e["Bedingung"])
+            e["In_Kraft"] = _datum(" ".join(spalten[5]))
+            e["Ausser_Kraft"] = _datum(" ".join(spalten[6]))
+            e["Gruende"] = _zellen_text(spalten[7])
+            e["Aktiv"] = "1"
+            e["Quelle"] = "La-PDF " + ausgabe if ausgabe else "La-PDF"
+            e["Schluessel"] = la_schluessel(e)
+            eintraege.append(e)
+    return eintraege, ausgabe
+
+
+_LA_ALLGEMEIN = {"hp", "bft", "pbf", "gbf", "hbf", "bf", "üst", "ust", "abzw", "awanst", "bk", "sbk",
+                 "ferngl", "pz", "gl", "asig", "esig", "b"}
+
+
+def _la_tokens(name):
+    n = (name or "").lower()
+    for ch in "=-()/.,":
+        n = n.replace(ch, " ")
+    return [t for t in n.split() if t and t not in _LA_ALLGEMEIN]
+
+
+def _la_abk(a, b):
+    """a ist Abkürzung von b (oder gleich): gleicher Anfang, Buchstaben in Reihenfolge."""
+    if len(a) > len(b):
+        a, b = b, a
+    if a == b:
+        return True
+    if a[0] != b[0]:
+        return False
+    it = iter(b)
+    return all(c in it for c in a)
+
+
+def la_name_passt(x, y):
+    tx, ty = _la_tokens(x), _la_tokens(y)
+    if not tx or not ty:
+        return False
+    n = min(len(tx), len(ty))
+    return all(_la_abk(tx[i], ty[i]) for i in range(n))
+
+
+class LaDatei:
+    """La-Einträge in zusi_la.csv (mit Excel bearbeitbar, Trennzeichen ;)."""
+
+    def __init__(self, pfad=LA_DATEI):
+        self.pfad = pfad
+        self.eintraege = []
+        self.fehler = None
+        self.laden()
+
+    def laden(self):
+        self.eintraege, self.fehler = [], None
+        if not _os.path.exists(self.pfad):
+            return
+        try:
+            with open(self.pfad, encoding="utf-8-sig", newline="") as f:
+                for row in csv.DictReader(f, delimiter=";"):
+                    e = {k: (row.get(k) or "").strip() for k in LA_FELDER}
+                    if not e["Schluessel"]:
+                        e["Schluessel"] = la_schluessel(e)
+                    self.eintraege.append(e)
+        except (OSError, csv.Error, UnicodeDecodeError) as ex:
+            self.fehler = f"{self.pfad}: {ex}"
+
+    def speichern(self):
+        with open(self.pfad, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=LA_FELDER, delimiter=";", extrasaction="ignore")
+            w.writeheader()
+            for e in self.eintraege:
+                w.writerow(e)
+
+    def importieren(self, pdf_daten: bytes):
+        """Neue La-PDF einlesen: fehlende Einträge hinzufügen, leere Felder ergänzen.
+        Vorhandene Werte (auch eigene Änderungen) bleiben unverändert."""
+        neu_liste, ausgabe = la_aus_pdf(PdfText, pdf_daten)
+        if not neu_liste:
+            raise ValueError("In der PDF wurden keine La-Einträge gefunden.")
+        index = {e["Schluessel"]: e for e in self.eintraege}
+        bericht = {"ausgabe": ausgabe, "gelesen": len(neu_liste), "neu": [], "ergaenzt": [],
+                   "gleich": 0, "nicht_mehr": []}
+        gesehen = set()
+        for e in neu_liste:
+            gesehen.add(e["Schluessel"])
+            alt = index.get(e["Schluessel"])
+            if alt is None:
+                self.eintraege.append(e)
+                index[e["Schluessel"]] = e
+                bericht["neu"].append(e)
+                continue
+            felder = [k for k in LA_FELDER if k not in ("Aktiv", "Quelle") and not alt.get(k) and e.get(k)]
+            for k in felder:
+                alt[k] = e[k]
+            if felder:
+                bericht["ergaenzt"].append((alt, felder))
+            else:
+                bericht["gleich"] += 1
+        bericht["nicht_mehr"] = [e for e in self.eintraege if e["Schluessel"] not in gesehen]
+        self.speichern()
+        return bericht
+
+
+def la_zuordnen(fpl, eintraege, max_abstand_m=20000.0):
+    """La-Einträge auf den Laufweg des Buchfahrplans legen.
+    Ein Eintrag gilt, wenn eine seiner Betriebsstellen im Buchfahrplan steht,
+    sein km-Bereich in der Nähe liegt und die km-Richtung zur Fahrtrichtung passt."""
+    if fpl is None:
+        return []
+    fpl_namen = [(r["L"], n) for r in fpl.rows for n in (r.get("name"), r.get("name_r")) if n]
+    out = []
+    for e in eintraege:
+        if e.get("Aktiv", "1") in ("0", "nein", "Nein"):
+            continue
+        kv, kb = _km(e.get("km_von", "")), _km(e.get("km_bis", ""))
+        if kv is None or kb is None:
+            continue
+        namen = [n.strip() for n in (e.get("Betriebsstellen") or "").split(" - ") if n.strip()]
+        orte = [L for L, fn in fpl_namen if any(la_name_passt(n, fn) for n in namen)]
+        if not orte:
+            strecke_namen = [n.strip() for n in re.split(r" - ", e.get("Streckenname") or "") if n.strip()]
+            orte = [L for L, fn in fpl_namen if any(la_name_passt(n, fn) for n in strecke_namen)]
+        if not orte:
+            continue
+        cv, cb = fpl.laufweg_aus_km(kv), fpl.laufweg_aus_km(kb)
+        if not cv or not cb:
+            continue
+        laenge = abs(kb - kv) * 1000.0
+        best = None
+        for a in cv:
+            for b in cb:
+                if laenge > 0:
+                    if b <= a or abs((b - a) - laenge) > max(100.0, 0.3 * laenge):
+                        continue
+                elif abs(b - a) > 1:
+                    continue
+                abst = min(abs((a + b) / 2 - L) for L in orte)
+                if abst <= max_abstand_m and (best is None or abst < best[0]):
+                    best = (abst, a, b)
+        if best is None:
+            continue
+        v = e.get("v_kmh")
+        try:
+            v = float(v) if v else None
+        except ValueError:
+            v = None
+        km_t = e["km_von"] if kv == kb else f"{e['km_von']}–{e['km_bis']}"
+        text = e.get("Besonderheit") or ""
+        if not v:
+            text = " – ".join(t for t in (text, e.get("Gruende")) if t)
+        item = {"nr": e.get("Nr", ""), "von": best[1], "bis": best[2], "v": v,
+                "gleis": e.get("Gleis") or "alle", "km": km_t, "text": text,
+                "grund": e.get("Gruende", ""), "strecke": e.get("Strecke", "")}
+        if not v and any(not o["v"] and o["text"] == text and abs(o["von"] - item["von"]) < 50 for o in out):
+            continue
+        out.append(item)
+    out.sort(key=lambda o: o["von"])
+    return out
+
+
 # ==========================================================================
 # Einstellungen
 # ==========================================================================
@@ -679,7 +1369,8 @@ class Konfig(dict):
     STANDARD = {"host": DEFAULT_HOST, "port": DEFAULT_PORT, "stil": "Ks",
                 "gegengleis": False, "gleis": "Automatisch", "la_beachten": True,
                 "signal_speed": "Automatisch", "signal_dist": "Automatisch",
-                "pzb_system": "Automatisch", "pzb_schaetzen": "Automatisch"}
+                "pzb_system": "Automatisch", "pzb_schaetzen": "Automatisch",
+                "la_datei": True}
 
     def __init__(self):
         super().__init__(self.STANDARD)
@@ -871,6 +1562,11 @@ class Zustand:
         self.kurven = {}                  # "1000"/"500" -> Kurvendaten
         self.kurve_letzte = None
         self._prev = {}
+        self.la_datei = LaDatei()         # zusi_la.csv
+        self.la_items = []                # La-Einträge auf dem aktuellen Fahrplan
+        self.prog_empfangen = {}          # Programmdaten-IDs: (Bytes, Uhrzeit)
+        self.la_roh = None                # La-Rohdatei (XML) von Zusi
+        self.strnr_roh = None             # Streckennummerndatei (XML) von Zusi
         self._pzb_ids_gesehen = set()     # welche Indusi-Attribute das Fahrzeug je gesendet hat
         self._z_im_paket = False
         self._sch = {"ds": None, "sp": None}   # Schätzmodus: letzter Signalstand
@@ -1317,6 +2013,12 @@ class Zustand:
                 "rest_t": rest_t, "ende_grund": k.get("ende_grund", "")}
 
     def update_prog(self, prog: Node):
+        for aid, data in prog.attrs:
+            self.prog_empfangen[aid] = (len(data or b""), self.uhrzeit_text() or time.strftime("%H:%M:%S"))
+        for aid, name in ((0x0014, "la_roh"), (0x0015, "strnr_roh")):
+            d = prog.attr(aid)
+            if d:
+                setattr(self, name, d.rstrip(b"\x00"))
         if prog.text(0x0002):
             self.zugnummer = prog.text(0x0002)
         raw = prog.attr(0x0004)
@@ -1332,8 +2034,36 @@ class Zustand:
             if spaet and self.gesamtweg is not None:
                 self.laufweg.offset = self.gesamtweg
             self.laufweg.kalibrieren(self.fpl, self.km, self.gesamtweg)
+            self.la_neu_zuordnen()
             self.sig_aktuell, self.sig_aktuell_bekannt = None, False
             self.sig_anfahrt, self.sig_grund = None, ""
+
+    def la_neu_zuordnen(self):
+        try:
+            self.la_items = la_zuordnen(self.fpl, self.la_datei.eintraege)
+        except Exception:  # noqa: BLE001 – La darf die Anzeige nie stören
+            self.la_items = []
+
+    def _la_auswerten(self, r, pos, gegengleis):
+        """La aus zusi_la.csv: 2 km vorher ankündigen, in der Stelle begrenzen."""
+        aktiv = None
+        zl = self.zuglaenge()
+        for it in self.la_items:
+            if it["gleis"] == "Gegengleis" and not gegengleis:
+                continue
+            if it["gleis"] == "Regelgleis" and gegengleis:
+                continue
+            d = it["von"] - pos
+            if it["v"]:
+                if 0 < d <= VORSCHAU_SPEED_M:
+                    r["vorschau"].append((d, it["v"], f"La km {it['km']}"))
+                if it["von"] <= pos and pos - zl <= it["bis"]:
+                    if aktiv is None or it["v"] < aktiv["v"]:
+                        aktiv = it
+            elif -30 <= d <= VORSCHAU_SPEED_M:
+                wo = f"in {d / 1000:.1f} km " if d > 0 else ""
+                r["info"].append(f"La-Hinweis {wo}(km {it['km']}): {it['text']}")
+        return aktiv
 
     # --- Helfer -----------------------------------------------------------
     def zi(self, aid):
@@ -1573,6 +2303,9 @@ class Zustand:
                     fpl_kmh = min(fpl_kmh, zug_vmax)
             self._fpl_vorschau(r, pos, zug_vmax, gegengleis)
             self._fpl_halt(r, pos)
+        la_aktiv = None
+        if self.fpl and pos is not None and (self.konfig or {}).get("la_datei", True) and self.la_items:
+            la_aktiv = self._la_auswerten(r, pos, gegengleis)
 
         # ---- Rangfolge -----------------------------------------------------
         zb_txt = None
@@ -1603,6 +2336,10 @@ class Zustand:
                 r["la"] = (f"Strecke meldet {strecke:.0f} km/h statt {basis[0]:.0f} km/h "
                            "– vermutlich Langsamfahrstelle")
                 basis = (strecke, "Langsamfahrstelle")
+            if la_aktiv is not None and (basis is None or la_aktiv["v"] < basis[0] + 0.5):
+                basis = (la_aktiv["v"], "La")
+                grund = f" ({la_aktiv['grund']})" if la_aktiv["grund"] else ""
+                r["la"] = f"La {la_aktiv['v']:.0f} km/h, km {la_aktiv['km']}{grund}"
             kandidaten = ([basis] if basis else []) + r["caps"]
             if kandidaten:
                 v_erl, quelle = min(kandidaten, key=lambda x: x[0])
@@ -1729,7 +2466,56 @@ class Zustand:
             z.append(self.fpl.raw.decode("utf-8", "replace"))
         else:
             z.append(f"--- Buchfahrplan: {self.fpl_fehler or 'nicht empfangen'} ---")
+        z.append("")
+        z.append(f"--- La-Datei: {self.la_datei.pfad} ---")
+        if self.la_datei.fehler:
+            z.append("Fehler: " + self.la_datei.fehler)
+        z.append(f"{len(self.la_datei.eintraege)} Einträge, auf diesem Fahrplan: {len(self.la_items)}")
+        pos = self.laufweg.jetzt(self.gesamtweg)
+        for it in self.la_items:
+            ab = f"{it['von'] - pos:8.0f} m" if pos is not None else "       ?"
+            z.append(f"  Nr {it['nr']:>3} {it['strecke']:5} km {it['km']:14} Laufweg {it['von']:8.0f}–{it['bis']:8.0f}"
+                     f"  Abstand {ab}  {('%.0f km/h' % it['v']) if it['v'] else 'Hinweis'}"
+                     f"  {it['gleis']}  {it['text'] or it['grund']}")
+        z.append("")
+        z += self.la_diagnose()
         return "\n".join(z)
+
+    @staticmethod
+    def _xml_uebersicht(raw):
+        """Elementnamen mit Anzahl – zeigt den Aufbau einer unbekannten XML-Datei."""
+        try:
+            root = ET.fromstring(raw.decode("utf-8-sig", "replace").encode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            return f"(nicht als XML lesbar: {e})"
+        zaehler = {}
+        for el in root.iter():
+            zaehler[el.tag] = zaehler.get(el.tag, 0) + 1
+        return "XML-Elemente: " + ", ".join(f"{k} ×{v}" for k, v in zaehler.items())
+
+    def la_diagnose(self, max_zeichen=40000):
+        z = ["--- Programmdaten empfangen (ID: Bytes, Uhrzeit) ---"]
+        namen = {0x0001: "Zugdatei", 0x0002: "Zugnummer", 0x0003: "Ladepause",
+                 0x0004: "Buchfahrplan-XML", 0x0014: "La-Rohdatei-XML",
+                 0x0015: "Streckennummern-XML"}
+        if self.prog_empfangen:
+            for aid, (n, uhr) in sorted(self.prog_empfangen.items()):
+                z.append(f"  {aid:04X} {namen.get(aid, '?'):22s} {n:8d} Bytes  {uhr}")
+        else:
+            z.append("  (noch nichts empfangen)")
+        for titel, raw in (("La-Rohdatei (XML, ID 0x0014)", self.la_roh),
+                           ("Streckennummerndatei (XML, ID 0x0015)", self.strnr_roh)):
+            z.append("")
+            if not raw:
+                z.append(f"--- {titel}: nicht empfangen ---")
+                continue
+            z.append(f"--- {titel}: {len(raw)} Bytes ---")
+            z.append(self._xml_uebersicht(raw))
+            text = raw.decode("utf-8-sig", "replace")
+            z.append(text[:max_zeichen])
+            if len(text) > max_zeichen:
+                z.append(f"… gekürzt – vollständig in der beim Speichern mitgeschriebenen .xml-Datei")
+        return z
 
 
 # ==========================================================================
@@ -2367,6 +3153,7 @@ if tk is not None:
             self.btn = ttk.Button(top, text="Verbinden", command=self.toggle)
             self.btn.pack(side="left", padx=6)
             ttk.Button(top, text="Diagnose", command=self.show_diag).pack(side="right")
+            ttk.Button(top, text="La importieren …", command=self.la_importieren).pack(side="right", padx=6)
 
             opt = tk.Frame(self, bg=BG, padx=12)
             opt.pack(fill="x")
@@ -2379,8 +3166,10 @@ if tk is not None:
             cbg.bind("<<ComboboxSelected>>",
                      lambda e: self._opt("gleis", self.gleis_var.get()))
             self.la = tk.BooleanVar(value=self.konfig["la_beachten"])
+            self.la_d = tk.BooleanVar(value=self.konfig.get("la_datei", True))
             for text, var, key in (("Langsamfahrstellen aus Streckenwert erkennen",
-                                    self.la, "la_beachten"),):
+                                    self.la, "la_beachten"),
+                                   ("La ankündigen (zusi_la.csv)", self.la_d, "la_datei")):
                 tk.Checkbutton(opt, text=text, variable=var, bg=BG, fg=FG, selectcolor=PANEL,
                                activebackground=BG, activeforeground=FG,
                                command=lambda v=var, k=key: self._opt(k, v.get())
@@ -2411,6 +3200,8 @@ if tk is not None:
             opt3.pack(fill="x", pady=(2, 0))
             self.gleis_lbl = tk.Label(opt3, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
             self.gleis_lbl.pack(side="left")
+            self.la_lbl = tk.Label(opt3, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
+            self.la_lbl.pack(side="left", padx=(16, 0))
 
             # ---- scrollbarer Anzeigebereich ----
             sf = ScrollFrame(self)
@@ -2558,6 +3349,16 @@ if tk is not None:
             g = r.get("gleis")
             self.gleis_lbl.config(text=f"Gleis: {g}" if g else "",
                                   fg=ORANGE if g and g.startswith("Gegengleis") else DIM)
+            ld = self.z.la_datei
+            if ld.fehler:
+                la_t = "La: Datei nicht lesbar"
+            elif not ld.eintraege:
+                la_t = "La: keine La-Datei – „La importieren …“"
+            elif self.z.fpl is None:
+                la_t = f"La: {len(ld.eintraege)} Einträge"
+            else:
+                la_t = f"La: {len(self.z.la_items)} auf diesem Fahrplan ({len(ld.eintraege)} in Datei)"
+            self.la_lbl.config(text=la_t)
 
             rang = "\n".join(f"{n}: {w if w is not None else '–'}" for n, w in r["rang"])
             if v_erl is None:
@@ -2645,6 +3446,40 @@ if tk is not None:
                 self._diag_fuellen()
 
         # --- Diagnose ---------------------------------------------------------
+        def la_importieren(self):
+            from tkinter import filedialog, messagebox
+            pfad = filedialog.askopenfilename(
+                parent=self, title="La-Heft (PDF) importieren",
+                filetypes=[("La-Heft (PDF)", "*.pdf"), ("Alle Dateien", "*.*")])
+            if not pfad:
+                return
+            try:
+                with open(pfad, "rb") as f:
+                    daten = f.read()
+                b = self.z.la_datei.importieren(daten)
+            except Exception as e:  # noqa: BLE001
+                messagebox.showerror("La importieren", f"Die PDF konnte nicht gelesen werden:\n{e}", parent=self)
+                return
+            self.z.la_neu_zuordnen()
+            def kurz(e):
+                v = f"{e['v_kmh']} km/h" if e.get("v_kmh") else (e.get("Besonderheit") or e.get("Gruende") or "")[:30]
+                return f"  Nr {e.get('Nr', '')} · {e.get('Strecke', '')} · km {e.get('km_von', '')}–{e.get('km_bis', '')} · {v}"
+            zeilen = [f"Ausgabe: {b['ausgabe'] or 'unbekannt'}",
+                      f"Gelesene Einträge: {b['gelesen']}",
+                      f"Neu hinzugefügt: {len(b['neu'])}",
+                      f"Fehlende Angaben ergänzt: {len(b['ergaenzt'])}",
+                      f"Schon vorhanden: {b['gleich']}"]
+            if b["neu"]:
+                zeilen += ["", "Neu:"] + [kurz(e) for e in b["neu"][:12]]
+                if len(b["neu"]) > 12:
+                    zeilen.append(f"  … und {len(b['neu']) - 12} weitere")
+            if b["nicht_mehr"]:
+                zeilen += ["", f"{len(b['nicht_mehr'])} Einträge der La-Datei stehen nicht in dieser PDF.",
+                           "Sie bleiben erhalten; zum Abschalten in zusi_la.csv bei „Aktiv“ 0 eintragen."]
+            zeilen += ["", f"Gespeichert in:\n{self.z.la_datei.pfad}"]
+            messagebox.showinfo("La importiert", "\n".join(zeilen), parent=self)
+            self.dirty = True
+
         def show_diag(self):
             if self.diag_win and self.diag_win.winfo_exists():
                 self.diag_win.lift()
@@ -2692,8 +3527,20 @@ if tk is not None:
                 return
             with open(pfad, "w", encoding="utf-8") as f:
                 f.write(self.z.diagnose_text())
-            messagebox.showinfo("Gespeichert", f"Diagnose gespeichert:\n{pfad}",
-                                parent=self.diag_win)
+            extra = []
+            basis = pfad[:-4] if pfad.lower().endswith(".txt") else pfad
+            for endung, raw in (("_la.xml", self.z.la_roh), ("_streckennummern.xml", self.z.strnr_roh)):
+                if raw:
+                    try:
+                        with open(basis + endung, "wb") as f:
+                            f.write(raw)
+                        extra.append(basis + endung)
+                    except OSError:
+                        pass
+            info = f"Diagnose gespeichert:\n{pfad}"
+            if extra:
+                info += "\n\nZusätzlich:\n" + "\n".join(extra)
+            messagebox.showinfo("Gespeichert", info, parent=self.diag_win)
 
 
 
