@@ -40,8 +40,9 @@
 #    Schadcode, die durch Veränderungen Dritter entstehen, übernimmt der Autor
 #    keinerlei Verantwortung und Haftung.
 # ==============================================================================
+
 """
-Zusi 3 Geschwindigkeitsanzeige (TCP) – Version 6
+Zusi 3 Geschwindigkeitsanzeige (TCP) – Version 6.2
 
 Zeigt live aus Zusi 3 an:
   * gefahrene Geschwindigkeit, Streckenkilometer, Zusi-Uhrzeit
@@ -58,6 +59,7 @@ Nur Python-Standardbibliothek (tkinter, socket, struct, threading, xml, json).
 Start:  python zusi_tacho.py        (Zusi-TCP-Server, Standard-Port 1436)
 """
 
+import math
 import queue
 import socket
 import struct
@@ -77,7 +79,7 @@ except ImportError:        # pragma: no cover
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 1436
 CLIENT_NAME = "Python Zusi-Tacho"
-CLIENT_VERSION = "6.0"
+CLIENT_VERSION = "6.2"
 
 VORSCHAU_SPEED_M = 2000     # Vorschau nächste Geschwindigkeit
 VORSCHAU_HALT_M = 3000      # Vorschau nächster Halt
@@ -134,40 +136,93 @@ PZB_BEFEHL = 40
 # PZB-90-Überwachungskurven
 #   1000 Hz: zeitabhängig von V_start auf V_ende in T Sekunden, aktiv 1250 m
 #   500 Hz:  wegabhängig von V_start auf V_ende in 153 m, aktiv 250 m
-PZB_1000 = {2: (105, 55, 38), 3: (125, 70, 29), 4: (165, 85, 23), 5: (165, 85, 23)}
-PZB_500 = {2: (40, 25), 3: (50, 35), 4: (65, 45), 5: (65, 45)}
-PZB_1000_WEG, PZB_1000_WIRKSAM = 1250.0, 700.0
-PZB_500_WEG, PZB_500_RAMPE = 250.0, 153.0
+PZB_500_RAMPE = 153.0
+PZB_VORSIGNAL_M = 1000.0   # Schätzmodus: Regelabstand Vorsignal (1000-Hz-Magnet)
+PZB_500_VOR_M = 250.0      # Schätzmodus: 500-Hz-Magnet vor dem Hauptsignal
+# Zusi-Attribute im Knoten "Indusi-Betriebsdaten" (0x0065/0x0003). Neuere Fahrzeuge
+# senden die Melder als "aus/an/blinkend" unter anderen IDs.
+PZB_LM_IDS = {"lm1000": (0x0005, 0x002F), "lm500": (0x000A, 0x0033), "befehl": (0x000B, 0x0034)}
+PZB_ATTR_NAMEN = {
+    0x0002: "(Zustand)", 0x0003: "(ZB-Grund)", 0x0005: "(LM 1000 Hz)", 0x0009: "(Hupe)",
+    0x000A: "(LM 500 Hz)", 0x000B: "(LM Befehl)", 0x000C: "(Melderbild)",
+    0x0017: "(LZB H)", 0x0018: "(LZB E40)", 0x0019: "(LZB Ende)", 0x001A: "(LZB B)",
+    0x001B: "(LZB Ü)", 0x001C: "(LZB G)", 0x001E: "(LZB V40)", 0x001F: "(LZB S)",
+    0x002C: "(1000 Hz erfolgt)", 0x002D: "(500 Hz erfolgt)", 0x002E: "(2000 Hz erfolgt)",
+    0x002F: "(LM 1000 Hz)", 0x0030: "(LM O)", 0x0031: "(LM M)", 0x0032: "(LM U)",
+    0x0033: "(LM 500 Hz)", 0x0034: "(LM Befehl)", 0x0038: "(LZB H)", 0x0039: "(LZB E40)",
+    0x003A: "(LZB Ende)", 0x003B: "(LZB B)", 0x003C: "(LZB Ü)", 0x003D: "(LZB EL)",
+    0x003E: "(LZB V40)", 0x003F: "(LZB S)",
+}
+ZB_RUECKRECHNUNG_S = 4.0       # PZB: 4 s Quittierzeit nach 1000-Hz-Magnet
+PZB_FLAG_IDS = {"1000": 0x002C, "500": 0x002D, "2000": 0x002E}   # "Beeinflussung erfolgt"
 ZUGART_NAME = {2: "U", 3: "M", 4: "O", 5: "S-Bahn"}
 
 # --------------------------------------------------------------------------
-# PZB-/Indusi-Bauarten mit ihrer Überwachungsart
-#   art "kurve": stetige Überwachungskurven (1000 Hz zeitabhängig, 500 Hz wegabhängig)
+# PZB-/Indusi-Bauarten (Werte nach Zusi-3-Dokumentation, Kap. 2.12.2 / 2.12.3)
+#   art "kurve": 1000 Hz zeitabhängig linear (k1000: V_start, V_ende, T s),
+#                500 Hz wegabhängig parabelförmig (k500: V_start, V_ende über rampe500 m)
 #   art "punkt": nur Prüfungen an einzelnen Punkten
-#        1000 Hz: Geschwindigkeitsprüfung T Sekunden nach dem Magneten
-#        500 Hz:  Sofortprüfung am Magneten
-#   restriktiv: kennt die restriktive Überwachung (45 / 25 km/h)
-#   vmax:       überwacht die Zugart-Höchstgeschwindigkeit
-#   gesichert:  False = Werte nicht durch Quellen bestätigt, bitte prüfen
+#                1000 Hz: Prüfung T s nach dem Magneten (p1000: V, T)
+#                500 Hz:  Sofortprüfung am Magneten (p500: V)
+#   art "weg":   PZ 80 der DR – rein wegabhängige Kurve von der Programm-
+#                geschwindigkeit auf 60 km/h, 500 Hz: auf 40 km/h in 250 m
+#   w1000/w500: Länge der Überwachung (m), befreien: ab hier Befreiung möglich (m)
+#   gesichert:  False = einzelne Werte sind abgeleitet, bitte prüfen
 # --------------------------------------------------------------------------
-PZB_PUNKT_1000 = {2: (60, 34), 3: (75, 26), 4: (95, 20), 5: (95, 20)}   # (V-Prüf, T s)
-PZB_PUNKT_500 = {2: 40, 3: 50, 4: 65, 5: 65}
+_K500_PZB = {2: (40, 25), 3: (50, 35), 4: (65, 45), 5: (65, 45)}
+_I60_P500 = {2: 40, 3: 50, 4: 65, 5: 65}
 PZB_SYSTEME = {
-    "PZB 90": dict(art="kurve", restriktiv=True, vmax=True, gesichert=True,
-                   info="PZB 90 (auch I 60 M, PZ 80 R, Trainguard Basic, EBICab)"),
-    "I 60 R": dict(art="kurve", restriktiv=False, vmax=True, gesichert=True,
-                   info="I 60 R – Kurven wie PZB 90, ohne restriktive Überwachung"),
-    "I 80 (LZB 80)": dict(art="kurve", restriktiv=False, vmax=True, gesichert=False,
-                          info="I 80 / LZB 80 ohne PZB 90 – Kurven wie I 60 R"),
-    "PZ 80 (DR)": dict(art="kurve", restriktiv=True, vmax=True, gesichert=False,
-                       info="PZ 80 der DR – Kurven vorläufig wie PZB 90"),
-    "I 60 / PZB 60": dict(art="punkt", restriktiv=False, vmax=False, gesichert=False,
-                          info="I 60 / PZB 60 (ÖBB) – Punktprüfungen, keine Kurve"),
-    "I 54": dict(art="punkt", restriktiv=False, vmax=False, gesichert=False,
-                 info="I 54 – Punktprüfungen, Werte vorläufig wie I 60"),
+    "PZB 90": dict(
+        art="kurve", restriktiv=True, vmax=True, gesichert=True,
+        k1000={2: (105, 55, 38), 3: (125, 70, 29), 4: (165, 85, 23), 5: (165, 85, 23)},
+        k500=_K500_PZB, w1000=1250.0, w500=250.0, befreien=700.0,
+        info="PZB 90 V1.6/2.0 (auch PZ 80 R, Trainguard Basic, EBICab)"),
+    "PZB 90 V1.5": dict(
+        art="kurve", restriktiv=True, vmax=True, gesichert=False,
+        k1000={2: (105, 60, 34), 3: (125, 75, 26), 4: (165, 95, 20), 5: (165, 95, 20)},
+        k500=_K500_PZB, w1000=1250.0, w500=250.0, befreien=700.0,
+        info="PZB 90 V1.5 – 1000-Hz-Kurven wie I 60 R (95/75/60 km/h)"),
+    "I 60 R / I 80": dict(
+        art="kurve", restriktiv=False, vmax=True, gesichert=False,
+        k1000={2: (105, 60, 34), 3: (125, 75, 26), 4: (165, 95, 20), 5: (165, 95, 20)},
+        k500=_K500_PZB, w1000=700.0, w500=250.0, befreien=None,
+        info="I 60 R / I 80 – stetige Kurven auf 95/75/60 km/h, 700 m, ohne restriktiv"),
+    "PZ 80 (DR)": dict(
+        art="weg", restriktiv=False, vmax=True, gesichert=False,
+        w1000=1400.0, w500=250.0, befreien=500.0,
+        info="PZ 80 der DR – wegabhängige Kurve auf 60 km/h, 500 Hz auf 40 km/h"),
+    "I 60": dict(
+        art="punkt", restriktiv=False, vmax=False, gesichert=False,
+        p1000={2: (60, 34), 3: (75, 26), 4: (95, 20), 5: (95, 20)}, p500=_I60_P500,
+        w1000=1250.0, w500=250.0, befreien=None,
+        info="I 60 – Prüfung nach 20 s auf 95/75/60 km/h, 500 Hz Sofortprüfung"),
+    "I 60 DR": dict(
+        art="punkt", restriktiv=False, vmax=False, gesichert=False,
+        p1000={2: (50, 34), 3: (65, 26), 4: (90, 20), 5: (90, 20)}, p500=_I60_P500,
+        w1000=1250.0, w500=250.0, befreien=None,
+        info="I 60 DR – Punktprüfung auf 90/65/50 km/h"),
+    "I 60 M": dict(
+        art="punkt", restriktiv=False, vmax=False, gesichert=True,
+        p1000={z: (25, 45) for z in (2, 3, 4, 5)}, p500={z: 10 for z in (2, 3, 4, 5)},
+        w1000=1250.0, w500=250.0, befreien=None,
+        info="I 60 M (Rangierloks) – 25 km/h nach 45 s, 500 Hz 10 km/h"),
+    "PZB 60 (ÖBB)": dict(
+        art="punkt", restriktiv=False, vmax=False, gesichert=False,
+        p1000={2: (70, 26), 3: (70, 26), 4: (90, 20), 5: (90, 20)}, p500=_I60_P500,
+        w1000=1250.0, w500=250.0, befreien=None,
+        info="PZB 60 (ÖBB) – wie I 60, Prüfung auf 90/70 km/h, keine Zugart U"),
+    "I 54": dict(
+        art="punkt", restriktiv=False, vmax=False, gesichert=False,
+        p1000={2: (60, 34), 3: (75, 26), 4: (95, 20), 5: (95, 20)}, p500=_I60_P500,
+        w1000=1250.0, w500=250.0, befreien=None,
+        info="I 54 – Prüfwerte wie I 60, Zugart fest eingestellt"),
 }
 PZB_SYSTEM_AUSWAHL = ["Automatisch"] + list(PZB_SYSTEME)
 GLEIS_AUSWAHL = ["Automatisch", "Regelgleis", "Gegengleis"]
+# Automatisch = nur wenn das Fahrzeug keine PZB-Daten liefert (z. B. ETCS mit PZB als STM)
+PZB_SCHAETZEN_AUSWAHL = ["Automatisch", "Immer", "Aus"]
+PZ80_VERZ = 0.556          # m/s² – ergibt Programm 12: 120 -> 60 km/h in 750 m
+PZ80_ZIEL_1000, PZ80_ZIEL_500 = 60.0, 40.0
 
 
 def pzb_system_erkennen(bauart):
@@ -176,19 +231,38 @@ def pzb_system_erkennen(bauart):
     if not bauart:
         return "PZB 90", False
     b = bauart.lower().replace(" ", "").replace("-", "").replace("_", "")
-    if any(x in b for x in ("pzb90", "trainguard", "ebicab", "i60m", "pz80r", "pr80r")):
+    if any(x in b for x in ("pzb90", "trainguard", "ebicab", "pz80r", "pr80r")):
+        if "pzb90" in b and ("1.5" in b or "1,5" in b or "v15" in b):
+            return "PZB 90 V1.5", True
         return "PZB 90", True
     if "pz80" in b:
         return "PZ 80 (DR)", True
-    if "i60r" in b:
-        return "I 60 R", True
-    if "pzb60" in b or "i60" in b:
-        return "I 60 / PZB 60", True
+    if "i60r" in b or "i80" in b or "lzb80" in b:
+        return "I 60 R / I 80", True
+    if "i60dr" in b:
+        return "I 60 DR", True
+    if "i60m" in b:
+        return "I 60 M", True
+    if "pzb60" in b:
+        return "PZB 60 (ÖBB)", True
+    if "i60" in b:
+        return "I 60", True
     if "i54" in b or "h54" in b:
         return "I 54", True
-    if "i80" in b or "lzb80" in b:
-        return "I 80 (LZB 80)", True
     return "PZB 90", False
+
+
+def pzb_v500_parabel(va, ve, s, rampe):
+    """500-Hz-Kurve: parabelförmig über den Weg (konstante Verzögerung)."""
+    f = min(max(s, 0.0) / rampe, 1.0)
+    return math.sqrt(max(ve * ve, va * va - (va * va - ve * ve) * f))
+
+
+def pz80_v(v0, ziel, s):
+    """PZ 80: wegabhängige Kurve von v0 auf ziel (km/h) mit fester Verzögerung."""
+    v0_ms, ziel_ms = v0 / MS, ziel / MS
+    return max(ziel, math.sqrt(max(0.0, v0_ms * v0_ms - 2 * PZ80_VERZ * max(s, 0.0))) * MS)
+
 
 # Zugsicherungs-Zustände (IndusiZustand 0x0002), bei denen die PZB nicht überwacht
 PZB_INAKTIV = (1, 2, 3)
@@ -605,7 +679,7 @@ class Konfig(dict):
     STANDARD = {"host": DEFAULT_HOST, "port": DEFAULT_PORT, "stil": "Ks",
                 "gegengleis": False, "gleis": "Automatisch", "la_beachten": True,
                 "signal_speed": "Automatisch", "signal_dist": "Automatisch",
-                "pzb_system": "Automatisch"}
+                "pzb_system": "Automatisch", "pzb_schaetzen": "Automatisch"}
 
     def __init__(self):
         super().__init__(self.STANDARD)
@@ -797,6 +871,10 @@ class Zustand:
         self.kurven = {}                  # "1000"/"500" -> Kurvendaten
         self.kurve_letzte = None
         self._prev = {}
+        self._pzb_ids_gesehen = set()     # welche Indusi-Attribute das Fahrzeug je gesendet hat
+        self._z_im_paket = False
+        self._sch = {"ds": None, "sp": None}   # Schätzmodus: letzter Signalstand
+        self.pzb_protokoll = []           # Änderungen der Indusi-Attribute (Diagnose)
         self._t_off, self._t_last = 0.0, None
 
     # --- Eingang ----------------------------------------------------------
@@ -817,13 +895,27 @@ class Zustand:
         if zb is not None:
             self.zb_raw = zb
             if zb.text(0x0001):
+                if self.bauart and zb.text(0x0001) != self.bauart:
+                    self._pzb_ids_gesehen = set()      # anderes Fahrzeug
                 self.bauart = zb.text(0x0001)
             if zb.child(0x0002) is not None:
                 self.einst = zb.child(0x0002)
-            z = zb.child(0x0003)
+            z = self._indusi_knoten(zb)
+            self._z_im_paket = z is not None
             if z is not None:
-                for aid, data in z.attrs:
-                    self.zust_attrs[aid] = data
+                # Zusi schickt den Knoten immer vollständig: was fehlt, ist 0.
+                neu = {aid: data for aid, data in z.attrs}
+                for aid in set(neu) | set(self.zust_attrs):
+                    alt_w, neu_w = self.zust_attrs.get(aid), neu.get(aid)
+                    a_i = int.from_bytes(alt_w or b"", "little")
+                    n_i = int.from_bytes(neu_w or b"", "little")
+                    if a_i != n_i and len(neu_w or alt_w or b"") <= 2:
+                        self.pzb_protokoll.append(
+                            f"{self.uhrzeit_text() or '--:--:--'}  km {self.km if self.km is not None else 0:8.3f}"
+                            f"  Attr {aid:04X} {PZB_ATTR_NAMEN.get(aid, '')}: {a_i} → {n_i}")
+                del self.pzb_protokoll[:-300]
+                self.zust_attrs = neu
+                self._pzb_ids_gesehen.update(self.zust_attrs)
             if zb.child(0x0005) is not None:
                 self.etcs_betr = zb.child(0x0005)
         sig = ftd.child(ID_STATUS_SIGNALE)
@@ -935,7 +1027,7 @@ class Zustand:
 
     def zugart(self):
         z = self.einst.int(0x0001) if self.einst is not None else None
-        return z if z in PZB_1000 else 4
+        return z if z in ZUGART_NAME else 4
 
     def pzb_system(self):
         """-> (Systemname, Beschreibung der Herkunft)"""
@@ -949,18 +1041,83 @@ class Zustand:
             return name, f"„{self.bauart}“ unbekannt – Standard PZB 90"
         return name, "keine Bauart gemeldet – Standard PZB 90"
 
+    @staticmethod
+    def _indusi_knoten(zb):
+        """Knoten "Indusi-Betriebsdaten" = ausschließlich 0x0065/0x0003.
+        Achtung: Zusi schickt bei Fahrzeugen mit ETCS die Teilknoten oft in
+        getrennten Paketen (mal Indusi 0x0003, mal ETCS 0x0005). Der ETCS-Knoten
+        benutzt dieselben Attributnummern mit ganz anderer Bedeutung
+        (0x000A = Zielweg, 0x0009 = Zielgeschw. ...) und darf NIE als PZB
+        gelesen werden. Fehlt 0x0003 im Paket, bleibt der letzte Stand gültig."""
+        return zb.child(0x0003)
+
+    def lm(self, name):
+        """Leuchtmelder aus alter oder neuer Attribut-ID (0 = aus, 1 = an, 2 = blinkt)."""
+        for aid in PZB_LM_IDS[name]:
+            v = self.zi(aid)
+            if v:
+                return v
+        return 0
+
+    def pzb_datenquelle(self):
+        """Welche PZB-Daten liefert das Fahrzeug? -> 'melder' | 'meldung' | 'hupe' | None"""
+        g = self._pzb_ids_gesehen
+        if g & {0x0005, 0x000A, 0x002F, 0x0033}:
+            return "melder"
+        if g & set(PZB_FLAG_IDS.values()):
+            return "meldung"
+        if 0x0009 in g:
+            return "hupe"
+        return None
+
+    def pzb_schaetzen(self):
+        """Schätzmodus: Das Fahrzeug liefert keinerlei PZB-Daten (typisch bei ETCS
+        mit PZB als STM) -> Magnete werden aus den Signaldaten abgeleitet."""
+        if self.konfig.get("pzb_schaetzen", "Automatisch") == "Aus":
+            return False
+        if self.pzb_datenquelle() is not None:
+            return False
+        if self.konfig.get("pzb_schaetzen") == "Immer":
+            return True
+        if self.connected_at is None or time.monotonic() - self.connected_at < 5:
+            return False
+        e = self.etcs_betr
+        stm = e is not None and e.int(0x0001) == 1
+        return stm or e is None
+
     def _magnet(self, typ):
         self.magnete.insert(0, {"typ": typ, "km": self.km, "uhr": self.uhrzeit_text(),
                                 "v": abs(self.v) * MS if self.v is not None else None})
         del self.magnete[8:]
 
+    def _kurve_starten(self, typ, quelle, geschaetzt=False):
+        sys_name = self.pzb_system()[0]
+        k = {"typ": typ, "s0": self.gesamtweg, "t0": self._sim_t(), "za": self.zugart(),
+             "sys": sys_name, "ist": [], "ende": False, "quelle": quelle,
+             "geschaetzt": geschaetzt}
+        if PZB_SYSTEME[sys_name]["art"] == "weg":       # PZ 80: Programm aus Zug-vMax
+            vz = self.zug_vmax_kmh() or 120.0
+            k["v0"] = float(min(160, max(60, int(vz // 10) * 10)))
+            if typ == "500":
+                k["v0"] = PZ80_ZIEL_1000
+        self.kurven[typ] = k
+
+    def zug_vmax_kmh(self):
+        if self.einst is not None:
+            n = self.einst.path(0x0006)
+            if n is not None and n.int(0x0004):
+                return float(n.int(0x0004))
+        return self.fpl.vmax_zug if self.fpl and self.fpl.vmax_zug else None
+
     def _magnete_pruefen(self):
-        t = self._sim_t()
         weg = self.gesamtweg
         zs = self.zi(0x0002)
-        akt = {"lm1000": self.zi(0x0005) or 0, "lm500": self.zi(0x000A) or 0,
-               "befehl": self.zi(0x000B) or 0, "zw": self.zi(0x0003) or 0,
-               "hupe": self.zi(0x0009) or 0}
+        akt = {"lm1000": self.lm("lm1000"), "lm500": self.lm("lm500"),
+               "befehl": self.lm("befehl"), "zw": self.zi(0x0003) or 0,
+               "hupe": self.zi(0x0009) or 0,
+               "s": self.zi(0x001F) or self.zi(0x003F) or 0}
+        for typ, aid in PZB_FLAG_IDS.items():
+            akt["f" + typ] = self.zi(aid) or 0
         p = self._prev or {k: 0 for k in akt}
         self._prev = akt
         # Nur bei ausgeschalteter/gestörter PZB keine Erkennung. Viele Fahrzeuge
@@ -969,32 +1126,86 @@ class Zustand:
         if zs in PZB_INAKTIV or weg is None:
             return
         steigt = lambda k: akt[k] and not p.get(k)
+        # 1000 Hz: Melder, Meldung "Beeinflussung erfolgt" oder PZB-Hupe
         hupe_1000 = (akt["hupe"] == 1 and p.get("hupe") != 1 and not akt["lm1000"]
                      and "1000" not in self.kurven)
-        if steigt("lm1000") or hupe_1000:
-            self._magnet("1000 Hz" + (" (über PZB-Hupe erkannt)" if hupe_1000 else ""))
-            self.kurven["1000"] = {"typ": "1000", "s0": weg, "t0": t, "za": self.zugart(),
-                                   "sys": self.pzb_system()[0], "ist": [], "ende": False}
-        if steigt("lm500"):
-            self._magnet("500 Hz")
-            self.kurven["500"] = {"typ": "500", "s0": weg, "t0": t, "za": self.zugart(),
-                                  "sys": self.pzb_system()[0], "ist": [], "ende": False}
-        if akt["zw"] == 4 and p.get("zw") != 4:
+        if steigt("lm1000") or steigt("f1000") or hupe_1000:
+            q = ("Leuchtmelder" if steigt("lm1000") else
+                 "Beeinflussungsmeldung" if steigt("f1000") else "PZB-Hupe")
+            self._magnet("1000 Hz" + ("" if q == "Leuchtmelder" else f" (über {q} erkannt)"))
+            self._kurve_starten("1000", q)
+        if steigt("lm500") or steigt("f500"):
+            q = "Leuchtmelder" if steigt("lm500") else "Beeinflussungsmeldung"
+            self._magnet("500 Hz" + ("" if q == "Leuchtmelder" else f" (über {q} erkannt)"))
+            self._kurve_starten("500", q)
+        if (akt["zw"] == 4 and p.get("zw") != 4) or (steigt("f2000") and not akt["befehl"]):
             self._magnet("2000 Hz – Halt überfahren (Zwangsbremsung)")
-        if steigt("befehl"):
+        if steigt("befehl") or (steigt("f2000") and akt["befehl"]):
             self._magnet("Befehl 40 – 2000 Hz mit Befehlstaste")
-        # laufende Kurven mitschreiben / beenden
+        if self.pzb_schaetzen():
+            # ETCS mit PZB als STM: Zusi meldet keine PZB-Melder, setzt bei einer
+            # PZB-Zwangsbremsung aber den Melder „S“. Nicht quittierter 1000-Hz-
+            # Magnet -> Kurve rückwirkend (ca. 4 s vorher) starten, falls die
+            # Schätzung ihn noch nicht erfasst hat.
+            if steigt("s"):
+                self._magnet("Zwangsbremsung (Melder S) – Magnet nicht quittiert")
+                if "1000" not in self.kurven:
+                    self._kurve_starten("1000", "Zwangsbremsung (Melder S)")
+                    k = self.kurven.get("1000")
+                    if k is not None and self.v is not None:
+                        k["s0"] -= min(abs(self.v) * ZB_RUECKRECHNUNG_S, 200.0)
+                        k["t0"] -= ZB_RUECKRECHNUNG_S
+            self._magnete_schaetzen()
+        self._kurven_fortschreiben(akt)
+
+    def _magnete_schaetzen(self):
+        """Keine PZB-Daten vom Fahrzeug (ETCS mit PZB als STM): Magnete aus den
+        Signaldaten ableiten. 1000 Hz am Vorsignal (Regelabstand 1000 m vor dem
+        Hauptsignal) bei Halt erwarten oder Ankündigung ≤ 70 km/h bzw. 80/90 km/h
+        bei zu hoher Geschwindigkeit; 500 Hz 250 m vor Halt oder < 40 km/h."""
+        sp, ds = self.sig.lesen()
+        alt_ds = self._sch["ds"]
+        self._sch = {"ds": ds, "sp": sp}
+        if sp is None or ds is None or ds < 0 or sp < 0:
+            return
+        neu = alt_ds is None or ds > alt_ds + 50          # neues Signal voraus
+        v = abs(self.v) * MS if self.v is not None else 0.0
+        kmh = sp * MS
+        arm1000 = kmh < 0.5 or kmh <= 70.5 or (kmh <= 90.5 and v >= kmh + 15)
+        if arm1000 and ds <= PZB_VORSIGNAL_M and (neu or alt_ds > PZB_VORSIGNAL_M) \
+                and "1000" not in self.kurven and v > 1:
+            self._magnet("1000 Hz (geschätzt aus Signal)")
+            self._kurve_starten("1000", "Signaldaten (geschätzt)", geschaetzt=True)
+        if kmh < 40 and ds <= PZB_500_VOR_M and not neu and alt_ds > PZB_500_VOR_M \
+                and "500" not in self.kurven and v > 1:
+            self._magnet("500 Hz (geschätzt aus Signal)")
+            self._kurve_starten("500", "Signaldaten (geschätzt)", geschaetzt=True)
+
+    def _kurven_fortschreiben(self, akt):
+        weg, t = self.gesamtweg, self._sim_t()
+        melder_bekannt = self.pzb_datenquelle() == "melder" and self._z_im_paket
+        sp, _ = self.sig.lesen()
+        sig_frei = sp is not None and (sp < 0 or sp * MS > 90.5)
         for typ, k in list(self.kurven.items()):
+            sysd = PZB_SYSTEME.get(k["sys"], PZB_SYSTEME["PZB 90"])
             s_rel = weg - k["s0"]
             v_kmh = abs(self.v) * MS if self.v is not None else 0.0
             k["ist"].append((s_rel, v_kmh, t - k["t0"]))
             del k["ist"][:-3000]
-            laenge = PZB_1000_WEG if typ == "1000" else PZB_500_WEG
+            laenge = sysd["w1000"] if typ == "1000" else sysd["w500"]
             lm = akt["lm1000"] if typ == "1000" else akt["lm500"]
-            if s_rel > laenge + 20 or (not lm and s_rel > 5):
-                k["ende"] = True
-                k["ende_grund"] = ("Überwachungsweg zu Ende" if s_rel > laenge
-                                   else "Leuchtmelder erloschen (Befreiung)")
+            grund = None
+            if s_rel > laenge + 20:
+                grund = "Überwachungsweg zu Ende"
+            elif k["quelle"] == "Leuchtmelder" and melder_bekannt and not lm and s_rel > 5:
+                grund = "Leuchtmelder erloschen (Befreiung)"
+            elif k["geschaetzt"] and typ == "1000" and sig_frei and sysd["befreien"] \
+                    and s_rel >= sysd["befreien"]:
+                grund = "Signal zeigt Fahrt – vermutlich befreit"
+            elif typ == "500" and v_kmh < 0.5 and s_rel > 5 and sysd["art"] == "weg":
+                grund = "Stillstand (PZ 80 hebt 500 Hz auf)"
+            if grund:
+                k["ende"], k["ende_grund"] = True, grund
                 self.kurve_letzte = k
                 del self.kurven[typ]
 
@@ -1004,20 +1215,26 @@ class Zustand:
         bevorsteht bzw. am Prüfpunkt; danach None (keine Überwachung mehr)."""
         sysd = PZB_SYSTEME.get(k.get("sys"), PZB_SYSTEME["PZB 90"])
         mb = self.zi(0x000C) or 0
+        za = k["za"]
         if sysd["art"] == "punkt":
             if k["typ"] == "1000":
-                v, T = PZB_PUNKT_1000[k["za"]]
+                v, T = sysd["p1000"][za]
                 return float(v) if t_rel <= T + 1.0 else None
-            return float(PZB_PUNKT_500[k["za"]]) if s_rel <= 30.0 else None
+            return float(sysd["p500"][za]) if s_rel <= 30.0 else None
+        if sysd["art"] == "weg":
+            ziel = PZ80_ZIEL_1000 if k["typ"] == "1000" else PZ80_ZIEL_500
+            if k["typ"] == "500":     # 60 -> 40 km/h über 250 m
+                return pzb_v500_parabel(k.get("v0", 60.0), ziel, s_rel, sysd["w500"])
+            return pz80_v(k.get("v0", 120.0), ziel, s_rel)
         if k["typ"] == "1000":
             if sysd["restriktiv"] and mb in (2, 3):
                 return float(PZB_RESTRIKTIV)
-            va, ve, T = PZB_1000[k["za"]]
+            va, ve, T = sysd["k1000"][za]
             return max(ve, va - (va - ve) * max(t_rel, 0.0) / T)
         if sysd["restriktiv"] and mb == 4:
             return float(PZB_RESTRIKTIV_500)
-        va, ve = PZB_500[k["za"]]
-        return max(ve, va - (va - ve) * max(s_rel, 0.0) / PZB_500_RAMPE)
+        va, ve = sysd["k500"][za]
+        return pzb_v500_parabel(va, ve, s_rel, PZB_500_RAMPE)
 
     def kurve_daten(self):
         """Daten für die Bremskurven-Grafik (laufende oder zuletzt beendete Kurve)."""
@@ -1028,16 +1245,19 @@ class Zustand:
         typ, za = k["typ"], k["za"]
         sys_name = k.get("sys", "PZB 90")
         sysd = PZB_SYSTEME.get(sys_name, PZB_SYSTEME["PZB 90"])
-        laenge = PZB_1000_WEG if typ == "1000" else PZB_500_WEG
+        laenge = sysd["w1000"] if typ == "1000" else sysd["w500"]
         if k["ist"]:
             s_now, v_now, t_now = k["ist"][-1]
         else:
             s_now, v_now, t_now = 0.0, 0.0, 0.0
-        vorl = "" if sysd["gesichert"] else "  (Werte vorläufig)"
+        zusatz = "" if sysd["gesichert"] else "  (Werte teils abgeleitet)"
+        if k.get("geschaetzt"):
+            zusatz += "  – GESCHÄTZT aus Signaldaten"
         kurve, punkte, rest_t = [], [], None
+        zname = ZUGART_NAME.get(za, "?")
         if sysd["art"] == "punkt":
             if typ == "1000":
-                vp, T = PZB_PUNKT_1000[za]
+                vp, T = sysd["p1000"][za]
                 s_T = None                                  # Ort der Prüfung
                 for s_i, _, t_i in k["ist"]:
                     if t_i >= T:
@@ -1046,45 +1266,51 @@ class Zustand:
                 if s_T is None:                             # Prognose bei gleicher Geschw.
                     s_T = s_now + max(T - t_now, 0.0) * max(v_now / MS, 0.0)
                 punkte.append((min(s_T, laenge), vp, f"Prüfung nach {T} s"))
-                text = (f"1000 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: "
-                        f"Prüfung nach {T} s auf ≤ {vp} km/h{vorl}")
+                text = (f"1000 Hz · {sys_name} · Zugart {zname}: "
+                        f"Prüfung nach {T} s auf ≤ {vp} km/h{zusatz}")
                 rest_t = max(0.0, T - t_now)
             else:
-                vp = PZB_PUNKT_500[za]
+                vp = sysd["p500"][za]
                 punkte.append((0.0, vp, "Sofortprüfung"))
-                text = (f"500 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: "
-                        f"Sofortprüfung am Magneten ≤ {vp} km/h{vorl}")
+                text = (f"500 Hz · {sys_name} · Zugart {zname}: "
+                        f"Sofortprüfung am Magneten ≤ {vp} km/h{zusatz}")
             va = ve = vp
             v_ue = self.v_ueberwachung(k, s_now, t_now)
-            # Warnung nur, wenn die Prüfung kurz bevorsteht bzw. gerade läuft
             warn = (v_ue is not None and v_now > v_ue + 0.5
                     and (rest_t is None or rest_t <= 5.0))
-        elif typ == "1000":
-            for s_i, _, t_i in k["ist"][::max(1, len(k["ist"]) // 300)]:
-                kurve.append((s_i, self.v_ueberwachung(k, s_i, t_i)))
-            v_ms = max(v_now / MS, 1.0)
-            s = s_now
-            while s <= laenge:                       # Prognose bei gleicher Geschwindigkeit
-                kurve.append((s, self.v_ueberwachung(k, s, t_now + (s - s_now) / v_ms)))
-                s += 10
-            va, ve, T = PZB_1000[za]
-            text = (f"1000 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: {va} → {ve} km/h "
-                    f"in {T} s, aktiv {laenge:.0f} m{vorl}")
-            rest_t = max(0.0, T - t_now)
-            v_ue = self.v_ueberwachung(k, s_now, t_now)
-            warn = v_now > v_ue + 0.5
         else:
-            s = 0.0
-            while s <= laenge:
-                kurve.append((s, self.v_ueberwachung(k, s, 0)))
-                s += 5
-            va, ve = PZB_500[za]
-            text = (f"500 Hz · {sys_name} · Zugart {ZUGART_NAME[za]}: {va} → {ve} km/h "
-                    f"in 153 m, aktiv {laenge:.0f} m{vorl}")
+            if typ == "1000" and sysd["art"] == "kurve":
+                for s_i, _, t_i in k["ist"][::max(1, len(k["ist"]) // 300)]:
+                    kurve.append((s_i, self.v_ueberwachung(k, s_i, t_i)))
+                v_ms = max(v_now / MS, 1.0)
+                s = s_now
+                while s <= laenge:                   # Prognose bei gleicher Geschwindigkeit
+                    kurve.append((s, self.v_ueberwachung(k, s, t_now + (s - s_now) / v_ms)))
+                    s += 10
+                va, ve, T = sysd["k1000"][za]
+                text = (f"1000 Hz · {sys_name} · Zugart {zname}: {va} → {ve} km/h "
+                        f"in {T} s, aktiv {laenge:.0f} m{zusatz}")
+                rest_t = max(0.0, T - t_now)
+            else:                                    # wegabhängig: 500 Hz bzw. PZ 80
+                s = 0.0
+                while s <= laenge:
+                    kurve.append((s, self.v_ueberwachung(k, s, 0)))
+                    s += 5
+                if sysd["art"] == "weg":
+                    va = k.get("v0", 120.0)
+                    ve = PZ80_ZIEL_1000 if typ == "1000" else PZ80_ZIEL_500
+                    text = (f"{typ} Hz · {sys_name} · Programm {int(va // 10):02d}: "
+                            f"{va:.0f} → {ve:.0f} km/h über den Weg, aktiv {laenge:.0f} m{zusatz}")
+                else:
+                    va, ve = sysd["k500"][za]
+                    text = (f"500 Hz · {sys_name} · Zugart {zname}: {va} → {ve} km/h "
+                            f"in {PZB_500_RAMPE:.0f} m, aktiv {laenge:.0f} m{zusatz}")
             v_ue = self.v_ueberwachung(k, s_now, t_now)
             warn = v_now > v_ue + 0.5
         return {"typ": typ, "laufend": laufend, "text": text, "laenge": laenge,
                 "system": sys_name, "art": sysd["art"], "punkte": punkte,
+                "befreien": sysd["befreien"] if typ == "1000" else None,
+                "quelle": k.get("quelle", ""), "geschaetzt": k.get("geschaetzt", False),
                 "kurve": kurve, "ist": [(a, b) for a, b, _ in k["ist"]],
                 "s": s_now, "v": v_now, "v_ue": v_ue, "warn": laufend and warn,
                 "v_start": va, "v_ende": ve, "rest_m": max(0.0, laenge - s_now),
@@ -1189,6 +1415,10 @@ class Zustand:
         quellen = {}
         if zw:
             quellen["zw"] = self.zs(0x0004) or ZWANGSBREMSUNG_GRUND.get(zw, f"Code {zw}")
+        elif self.zi(0x001F) or self.zi(0x003F):
+            e = self.etcs_betr
+            stm = e is not None and e.int(0x0001) == 1
+            quellen["s"] = "PZB über ETCS-STM (Melder S)" if stm else "Melder S"
         # Hupe-Wert 2 meldet Zusi beim Betätigen einer PZB-Taste (nicht als Zwangs-
         # bremsung). Welche Taste: bei Befehl leuchtet gleichzeitig der Melder „Befehl 40“.
         if hupe == 2:
@@ -1265,21 +1495,36 @@ class Zustand:
                     r["vorschau"].append((weg, ziel * MS, "LZB Ziel"))
 
         # ---- PZB (überwacht nur -> Obergrenze) -----------------------------
-        if zb_fuehrt is None and zs not in PZB_INAKTIV and (zs is not None or self.zust_attrs):
+        schaetzen = self.pzb_schaetzen()
+        if zb_fuehrt is None and zs not in PZB_INAKTIV and \
+                (zs is not None or self.zust_attrs or schaetzen or self.kurven):
             zugart = self.einst.int(0x0001) if self.einst is not None else None
             werte = PZB_WERTE.get(zugart)
+            if werte is None and schaetzen:
+                werte = PZB_WERTE[self.zugart()]          # Zugart unbekannt -> O
             mb = self.zi(0x000C) or 0
-            lm1000, lm500 = self.zi(0x0005) or 0, self.zi(0x000A) or 0
-            befehl = self.zi(0x000B) or 0
+            lm1000, lm500 = self.lm("lm1000"), self.lm("lm500")
+            befehl = self.lm("befehl")
             sys_name, sys_herkunft = self.pzb_system()
             sysd = PZB_SYSTEME[sys_name]
             r["info"].append(f"Bremskurven: {sysd['info']} ({sys_herkunft})")
+            quelle = self.pzb_datenquelle()
+            if schaetzen:
+                r["info"].append("PZB-Daten fehlen (z. B. ETCS mit PZB als STM) – "
+                                 "Magnete werden aus den Signaldaten geschätzt")
+            elif quelle in ("meldung", "hupe"):
+                r["info"].append("PZB-Magnete über " + ("Beeinflussungsmeldung" if quelle == "meldung"
+                                                       else "PZB-Hupe") + " erkannt")
             if werte:
                 name, vmax, v1000, v500 = werte
                 if sysd["art"] == "punkt":
-                    v1000, v500 = PZB_PUNKT_1000[zugart][0], PZB_PUNKT_500[zugart]
-                txt = [f"PZB Zugart {name}"]
-                if sysd["vmax"]:
+                    v1000, v500 = sysd["p1000"][zugart or 4][0], sysd["p500"][zugart or 4]
+                elif sysd["art"] == "kurve":
+                    v1000, v500 = sysd["k1000"][zugart or 4][1], sysd["k500"][zugart or 4][1]
+                else:
+                    v1000, v500 = PZ80_ZIEL_1000, PZ80_ZIEL_500
+                txt = [f"PZB Zugart {name}" + (" (angenommen)" if zugart not in PZB_WERTE else "")]
+                if sysd["vmax"] and sysd["art"] != "weg":
                     r["caps"].append((vmax, f"PZB Zugart {name}"))
                 for typ, label in (("1000", "PZB 1000 Hz"), ("500", "PZB 500 Hz")):
                     k = self.kurven.get(typ)
@@ -1288,11 +1533,13 @@ class Zustand:
                         v_ue = self.v_ueberwachung(k, s_rel, t_rel)
                         if v_ue is not None:
                             art = "-Prüfung" if sysd["art"] == "punkt" else "-Kurve"
+                            if k.get("geschaetzt"):
+                                art += " (geschätzt)"
                             r["caps"].append((v_ue, label + art))
                             txt.append(f"{typ} Hz")
-                if "1000" not in self.kurven and (lm1000 or mb in (1, 3)) and sysd["art"] == "kurve":
+                if "1000" not in self.kurven and (lm1000 or mb in (1, 3)) and sysd["art"] != "punkt":
                     r["caps"].append((v1000, "PZB 1000 Hz")); txt.append("1000 Hz")
-                if "500" not in self.kurven and (lm500 or mb == 4) and sysd["art"] == "kurve":
+                if "500" not in self.kurven and (lm500 or mb == 4) and sysd["art"] != "punkt":
                     r["caps"].append((v500, "PZB 500 Hz")); txt.append("500 Hz")
                 if sysd["restriktiv"] and mb in (2, 3):
                     r["caps"].append((PZB_RESTRIKTIV, "PZB restriktiv")); txt.append("restriktiv")
@@ -1376,10 +1623,21 @@ class Zustand:
             return "Zusi sendet keinen Knoten 'Status Zugbeeinflussung'."
         sys_name, herkunft = self.pzb_system()
         teile = [f"Bauart: {self.bauart or '?'}", f"Kurven: {sys_name} ({herkunft})"]
-        namen = ((0x0002, "Zustand"), (0x0005, "LM 1000 Hz"), (0x000A, "LM 500 Hz"),
-                 (0x000B, "LM Befehl"), (0x0009, "Hupe"), (0x000C, "Melderbild"))
+        q = self.pzb_datenquelle()
+        teile.append("Magnet-Erkennung: " + {"melder": "Leuchtmelder", "meldung": "Beeinflussungsmeldung",
+                                             "hupe": "nur PZB-Hupe"}.get(q, "keine PZB-Daten")
+                     + (" → Schätzung aus Signaldaten" if self.pzb_schaetzen() else ""))
+        namen = ((0x0002, "Zustand"), (0x0005, "LM 1000 Hz"), (0x002F, "LM 1000 Hz neu"),
+                 (0x000A, "LM 500 Hz"), (0x0033, "LM 500 Hz neu"), (0x000B, "LM Befehl"),
+                 (0x0034, "LM Befehl neu"), (0x002C, "1000 Hz erfolgt"), (0x002D, "500 Hz erfolgt"),
+                 (0x002E, "2000 Hz erfolgt"), (0x0009, "Hupe"), (0x000C, "Melderbild"))
         for aid, name in namen:
-            teile.append(f"{name}: {self.zi(aid) if aid in self.zust_attrs else 'fehlt'}")
+            if aid in self.zust_attrs:
+                teile.append(f"{name}: {self.zi(aid)}")
+            elif aid in self._pzb_ids_gesehen:
+                teile.append(f"{name}: 0")
+            elif aid in (0x0002, 0x0005, 0x000A, 0x0009):
+                teile.append(f"{name}: fehlt")
         if self.etcs_betr is not None:
             lvl, mod = self.etcs_betr.int(0x0001), self.etcs_betr.int(0x0002)
             teile.append(f"ETCS: Level {ETCS_LEVEL.get(lvl, lvl)} / Modus "
@@ -1455,6 +1713,9 @@ class Zustand:
         z.append("")
         z.append("--- Status Signale (roh) ---")
         z += self.sig_raw.dump() if self.sig_raw else ["(nie empfangen)"]
+        z.append("")
+        z.append("--- PZB-Ereignisprotokoll (Änderungen Indusi-Betriebsdaten 0x0065/0x0003) ---")
+        z += self.pzb_protokoll or ["(keine Änderungen empfangen)"]
         z.append("")
         z.append("--- Status Zugbeeinflussung (roh) ---")
         z += self.zb_raw.dump() if self.zb_raw else ["(nie empfangen)"]
@@ -1967,8 +2228,10 @@ if tk is not None:
             self.cv.delete("all")
             if not k:
                 self.kopf.config(text="Noch kein Gleismagnet erkannt", fg=DIM)
-                self.werte.config(text="Erkennung über die PZB-Leuchtmelder 1000 Hz / 500 Hz / "
-                                       "Befehl und den Zwangsbremsgrund 2000 Hz.")
+                self.werte.config(text="Erkennung über die PZB-Leuchtmelder, die Beeinflussungs"
+                                       "meldungen von Zusi oder die PZB-Hupe. Fehlen alle PZB-"
+                                       "Daten (ETCS mit PZB als STM), werden die Magnete aus den "
+                                       "Signaldaten geschätzt.")
                 return
             zu_schnell = k["warn"]
             if k["laufend"]:
@@ -1990,8 +2253,9 @@ if tk is not None:
                     v_txt = f"V-Überwachung {k['v_ue']:5.0f} km/h"
                     prognose = ("\nKurve voraus: Prognose bei gleichbleibender Geschwindigkeit"
                                 if k["typ"] == "1000" and k["rest_t"] else "")
+                quelle = f"\nErkannt über: {k['quelle']}" if k.get("quelle") else ""
                 self.werte.config(text=f"Ist {k['v']:5.0f} km/h   {v_txt}"
-                                       f"   Ziel {k['v_ende']} km/h   {rest}{prognose}")
+                                       f"   Ziel {k['v_ende']:.0f} km/h   {rest}{prognose}{quelle}")
             else:
                 self.kopf.config(text=f"Beendet: {k['text']}", fg=DIM)
                 self.werte.config(text=k["ende_grund"])
@@ -2015,10 +2279,10 @@ if tk is not None:
             for s in range(0, int(L) + 1, schritt_s):
                 c.create_line(X(s), o, X(s), H - u, fill="#21262d")
                 c.create_text(X(s), H - u + 10, text=f"{s} m", fill=DIM, font=("Segoe UI", 8))
-            if k["typ"] == "1000" and k["art"] == "kurve":   # 700-m-Marke (Befreiung möglich)
-                c.create_line(X(PZB_1000_WIRKSAM), o, X(PZB_1000_WIRKSAM), H - u,
-                              fill="#6e7681", dash=(4, 3))
-                c.create_text(X(PZB_1000_WIRKSAM) + 3, o + 24, text="700 m", fill=DIM,
+            if k["befreien"]:                        # ab hier Befreiung möglich
+                xb = X(k["befreien"])
+                c.create_line(xb, o, xb, H - u, fill="#6e7681", dash=(4, 3))
+                c.create_text(xb + 3, o + 24, text=f"{k['befreien']:.0f} m", fill=DIM,
                               anchor="w", font=("Segoe UI", 8))
             # Zielgeschwindigkeit
             c.create_line(l, Y(k["v_ende"]), W - r_, Y(k["v_ende"]), fill=GRUEN, dash=(6, 4))
@@ -2134,6 +2398,14 @@ if tk is not None:
                     lambda e: self._opt("pzb_system", self.pzb_sys.get()))
             self.pzb_sys_lbl = tk.Label(opt2, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
             self.pzb_sys_lbl.pack(side="left", padx=6)
+            tk.Label(opt2, text="Magnete schätzen:", bg=BG, fg=FG).pack(side="right")
+            sw = self.konfig.get("pzb_schaetzen", "Automatisch")
+            self.pzb_sch = tk.StringVar(value=sw if sw in PZB_SCHAETZEN_AUSWAHL else "Automatisch")
+            cbs = ttk.Combobox(opt2, textvariable=self.pzb_sch, values=PZB_SCHAETZEN_AUSWAHL,
+                               state="readonly", width=11)
+            cbs.pack(side="right", padx=4, before=None)
+            cbs.bind("<<ComboboxSelected>>",
+                     lambda e: self._opt("pzb_schaetzen", self.pzb_sch.get()))
 
             opt3 = tk.Frame(self, bg=BG, padx=12)
             opt3.pack(fill="x", pady=(2, 0))
